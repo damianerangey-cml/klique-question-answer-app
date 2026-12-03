@@ -18,7 +18,7 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[str]) -> str:
-    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "fastapi", "uvicorn", *requirements])
+    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "fastapi", "uvicorn", "opentelemetry-sdk>=1.25", *requirements])
     desc = (app.version_task.comment or f"{app.name}, published from version {app.version_task.id}")
     desc = desc.encode("ascii", "replace").decode().replace('"', "'")[:300]
     # ASCII only: the manifest parser rejects anything else

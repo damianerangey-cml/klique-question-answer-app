@@ -40,18 +40,18 @@ def health():
 
 
 @api.post("/invoke")
-async def invoke(request: Request):
+async def invoke(request: Request):  # noqa: C901
     body = await request.json()
     tag = request.headers.get("x-app-tag") or "production"
-    with app.tagged(tag):
-        try:
+    trace_id = None
+    try:
+        # one OpenTelemetry root span per request; the app's own spans nest under it
+        with app.tracer.request("invoke", tags=(tag,), inputs=body) as trace_id:
             out = entry(**body)
-        except Exception as e:  # noqa: BLE001
-            last = app.tracer.traces()[-1:] or [{}]
-            return JSONResponse({"error": f"{type(e).__name__}: {e}", "trace_id": last[0].get("trace_id")}, 500)
-    last = app.tracer.traces()[-1:] or [{}]
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"{type(e).__name__}: {e}", "trace_id": trace_id}, 500)
     result = out if isinstance(out, dict) else {"result": out}
-    return {**result, "trace_id": last[0].get("trace_id")}
+    return {**result, "trace_id": trace_id}
 
 
 @api.post("/feedback")

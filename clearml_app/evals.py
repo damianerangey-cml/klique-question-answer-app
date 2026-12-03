@@ -17,7 +17,6 @@ from typing import Any, Callable
 
 from clearml import Dataset
 
-from .trace import tagged
 
 _SCORERS: dict[str, Callable] = {}
 
@@ -53,7 +52,7 @@ def _correctness(row, output, trace, judge):
 def _groundedness(row, output, trace, judge):
     if judge is None:
         return None
-    context = " ".join(str(s.get("outputs") or "") for s in trace["spans"] if s["kind"] == "retriever")[:6000]
+    context = " ".join(json.dumps(s.get("outputs"), default=str) for s in trace["spans"] if s["kind"] == "retriever")[:6000]
     if not context:
         return None
     answer = output.get("answer") if isinstance(output, dict) else str(output)
@@ -101,13 +100,14 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
     for i, row in enumerate(rows):
         t0 = time.perf_counter()
         error = None
-        with tagged("eval"):
-            try:
+        trace_id = None
+        try:
+            with app.tracer.request("eval", tags=("eval",), inputs=row["inputs"]) as trace_id:
                 output = fn(**row["inputs"])
-            except Exception as e:  # noqa: BLE001 - a failing question scores zero, the run goes on
-                output, error = {"answer": "", "sources": []}, f"{type(e).__name__}: {e}"
+        except Exception as e:  # noqa: BLE001 - a failing question scores zero, the run goes on
+            output, error = {"answer": "", "sources": []}, f"{type(e).__name__}: {e}"
         latencies.append((time.perf_counter() - t0) * 1000)
-        trace = app.tracer.traces()[-1] if app.tracer.traces() else {"spans": [], "tokens_in": 0, "tokens_out": 0}
+        trace = app.tracer.trace(trace_id) or {"spans": [], "tokens_in": 0, "tokens_out": 0}
         scores = {}
         for n, s in zip(names, fns):
             try:
