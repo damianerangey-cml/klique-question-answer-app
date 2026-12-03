@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clearml-app"
+version = "0.1.0"
+description = "Prototype of the proposed ClearML App layer: register, trace, evaluate and publish AI apps"
+requires-python = ">=3.9"
+dependencies = ["clearml>=2.0", "requests"]
+
+[tool.setuptools]
+packages = ["clearml_app"]

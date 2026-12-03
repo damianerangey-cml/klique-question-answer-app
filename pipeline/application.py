@@ -1,27 +1,19 @@
-"""The whole Question and Answer App as one pipeline.
+"""The Question and Answer App's components, as one pipeline.
 
-Four service steps and two job steps. The service steps leave their services running (see service_step.py); the job
+Three service steps and two job steps. The service steps leave their services running (see service_step.py); the job
 steps run and finish, as pipeline steps always have:
 
-    vector-store ──┐
-    embed-model  ──┼──> answer-service      (service: calls the other three; a task run straight from this repo)
-    chat-model   ──┘
+    vector-store, embed-model, chat-model   (services: public images run by their catalogue apps)
     ingest-docs ─────> load-docs            (job: versions the docs, then loads them into the vector store)
     (load-docs also waits for embed-model and vector-store)
-    all four services ──> application-record (job: groups them as one application in Project > Services)
+
+The app itself is not a service step. It is the code in assistant/, registered, evaluated and published as a ClearML
+App (see assistant/README.md); it declares these three components by name and the platform resolves their addresses.
 
 Running the pipeline applies it: a service whose description has not changed keeps running untouched, a changed one is
-replaced once its new instance answers, and a service whose state is set to `stopped` is stopped. The addresses travel
-from step to step as step outputs, so no service needs another's address written in by hand.
-
-answer-service is the team's own code, so it runs as a task straight from this repository, by default at the commit
-the pipeline itself runs: one commit describes the whole app, and the service's task page shows its repository,
-branch and commit. It keeps running: the platform restarts it when it fails, checks /health, and releases a new
-commit or settings as a new revision under the same task. The models and the vector store are public images, run by
-their catalogue apps.
+replaced once its new instance answers, and a service whose state is set to `stopped` is stopped.
 
 What can be changed from the pipeline's parameters, without touching the code:
-  answer_service_commit  the commit answer-service runs (empty: the pipeline's own commit)
   chat_model             the chat model (a GGUF file on Hugging Face)
   <service>_state        running or stopped, per service
 
@@ -34,7 +26,6 @@ import os
 from clearml import PipelineController, Task
 
 from ingest_pipeline import embed_docs, ingest_docs
-from application_record import application_record
 from service_step import service
 
 PIPELINE = "Question and Answer App"
@@ -89,20 +80,6 @@ def container(name: str, image: str, port: int, command: str = "", working_dir: 
     })
 
 
-def own_source() -> tuple[str, str, str]:
-    """The repository, branch and commit this pipeline runs from: the task's own record when it runs as a task, else
-    the clone it runs in"""
-    import subprocess
-    script = Task.current_task().data.script
-    if script and script.repository and script.version_num:
-        return script.repository, script.branch or "main", script.version_num
-    git = lambda *a: subprocess.check_output(["git", *a], cwd=os.path.dirname(os.path.abspath(__file__)), text=True).strip()
-    try:
-        return git("remote", "get-url", "origin"), git("rev-parse", "--abbrev-ref", "HEAD"), git("rev-parse", "HEAD")
-    except (OSError, subprocess.CalledProcessError):
-        raise RuntimeError("run the pipeline from a clone of the repository, or as a task created from it")
-
-
 def address(step: str) -> str:
     return "${" + step + ".parameters.Service/address}"
 
@@ -110,12 +87,9 @@ def address(step: str) -> str:
 if __name__ == "__main__":
     docs = {os.path.basename(p): open(p).read() for p in sorted(glob.glob(os.path.join(DOCS_DIR, "*.md")))}
     pipe = PipelineController(name=PIPELINE, project=PROJECT, version="1.0.0", add_pipeline_tags=False)
-    # where this pipeline itself runs from: answer-service runs from the same repository
-    repository, branch, own_commit = own_source()
-    pipe.add_parameter("answer_service_commit", "", "the commit answer-service runs (empty: the pipeline's own)")
     pipe.add_parameter("chat_model", CHAT_MODEL, "the chat model")
     pipe.add_parameter("docs_json", json.dumps(docs), "the product docs, from docs/ in the repository")
-    for s in ("vector_store", "embed_model", "chat_model", "answer_service"):
+    for s in ("vector_store", "embed_model", "chat_model"):
         pipe.add_parameter(f"{s}_state", "running", f"{s.replace('_', '-')}: running or stopped")
 
     def service_step(step: str, parents: list[str] | None = None, **kwargs) -> None:
@@ -132,18 +106,6 @@ if __name__ == "__main__":
                  launch=llama("embed-model", EMBED_MODEL, "embed", embedding=True))
     service_step("chat_model", app="llama-cpp-model-deployment", health="/chat/v1/models",
                  launch=llama("chat-model", "${pipeline.chat_model}", "chat"))
-    requirements = open(os.path.join(os.path.dirname(DOCS_DIR), "answer-service", "requirements.txt")).read()
-    service_step("answer_service", parents=["vector_store", "embed_model", "chat_model"],
-                 app="task", health="/health", open_to="Users",
-                 launch=json.dumps({
-                     "name": "answer-service", "project": PROJECT, "queue": QUEUE, "image": "python:3.11-slim",
-                     "repository": repository, "branch": branch, "commit": "${pipeline.answer_service_commit}",
-                     "entry_point": "serve.py", "working_dir": "answer-service", "port": 8080, "keep_running": True,
-                     "default_commit": own_commit, "requirements": requirements.strip() + "\nclearml"}),
-                 env="\n".join([f"CHAT_URL={address('chat_model')}/chat",
-                                f"EMBED_URL={address('embed_model')}/embed",
-                                f"VECTOR_URL={address('vector_store')}"]),
-                 token_routes="qa-chat-model,qa-embed-model,qa-vector-store")
 
     pipe.add_function_step(name="ingest_docs", function=ingest_docs, function_kwargs=dict(docs_json="${pipeline.docs_json}"),
                            function_return=["dataset_id"], cache_executed_step=False)
@@ -152,12 +114,4 @@ if __name__ == "__main__":
                            function_kwargs=dict(dataset_id="${ingest_docs.dataset_id}", embed_url=address("embed_model") + "/embed",
                                                 vector_url=address("vector_store"), routes="qa-embed-model,qa-vector-store"),
                            function_return=["points"])
-    steps = ("vector_store", "embed_model", "chat_model", "answer_service")
-    pipe.add_function_step(name="application_record", function=application_record, parents=list(steps),
-                           cache_executed_step=False, function_return=["record"],
-                           function_kwargs=dict(project=PROJECT, application=PIPELINE,
-                                                members="\n".join(f"{s.replace('_', '-')}=${{{s}.parameters.Service/instance}}"
-                                                                   for s in steps),
-                                                connections="\n".join(f"answer-service>{s}" for s in
-                                                                       ("chat-model", "embed-model", "vector-store"))))
     pipe.start_locally(run_pipeline_steps_locally=True)

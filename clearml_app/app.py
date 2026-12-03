@@ -1,0 +1,250 @@
+"""The App object: register, declare components, trace, evaluate, publish.
+
+Two modes, one code path:
+  * development - `python my_app.py` on a laptop or as a task. `App.create` makes a new version (a task) for the run.
+  * deployed    - the published app's runner sets CLEARML_APP_VERSION. `App.create` then loads that version instead
+                  of making one, and records traces on the running instance's own task.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Callable
+
+from clearml import Task
+from clearml.backend_api import Session
+
+from .trace import Tracer, tagged
+
+APP_TAG = "app"
+VERSION_TAG = "app-version"
+INSTANCE_TAG = "app-instance"
+TOKEN_SECONDS = 2 * 24 * 3600
+
+
+class PlatformError(RuntimeError):
+    pass
+
+
+def call(session: Session, service: str, action: str, body: dict) -> dict:
+    r = session.send_request(service, action, json=body)
+    data = r.json()
+    if r.status_code != 200:
+        raise PlatformError(f"{service}.{action}: {data.get('meta', {}).get('result_msg') or r.status_code}")
+    return data.get("data") or {}
+
+
+class Component:
+    """A declared component: where it is, how to authenticate, and the instance behind it.
+
+    The developer passes `url`, `token` and `headers` to whichever client they already use. The SDK ships no client.
+    """
+
+    def __init__(self, app: "App", key: str, kind: str, name: str, route: str | None, path: str):
+        self.app, self.key, self.kind, self.name, self.route, self.path = app, key, kind, name, route, path
+        self.instance_id: str | None = None
+        self.instance_status: str | None = None
+        self.app_id: str | None = None
+        self.base: str = ""
+
+    @property
+    def url(self) -> str:
+        return self.base + self.path
+
+    @property
+    def token(self) -> str:
+        return self.app._router_token()
+
+    @property
+    def headers(self) -> dict[str, str]:
+        # ask for plain responses: one hop through the router labels a body gzip without compressing it
+        return {"Authorization": f"Bearer {self.token}", "Accept-Encoding": "identity"}
+
+    def record(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "route": self.route, "path": self.path,
+                "instance_id": self.instance_id, "app_id": self.app_id, "url": self.url}
+
+    def __repr__(self) -> str:
+        return f"<{self.kind} {self.name} {self.url or '(no address)'}>"
+
+
+class App:
+    """An AI app on ClearML. Create one per script with `App.create(project=..., name=...)`."""
+
+    def __init__(self, project: str, name: str, task: Task, version_task: Task, deployed: bool):
+        self.project, self.name = project, name
+        self.task = task                  # where traces go: the version's run, or the running instance
+        self.version_task = version_task  # the version this code is
+        self.deployed = deployed
+        self.session: Session = task.session
+        self.components: dict[str, Component] = {}
+        self.prompts: dict[str, str] = {}
+        self.tools: dict[str, dict] = {}
+        self.entrypoint: str | None = None
+        self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
+        self.tracer = Tracer(task, name)
+        self._token: tuple[str, float] | None = None
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------ register
+    @classmethod
+    def create(cls, project: str, name: str, description: str = "") -> "App":
+        """Register the app (once) and start a new version for this run - or, inside a published app, load the
+        version that was published."""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", name):
+            raise ValueError("an app name is lowercase letters, digits and dashes, e.g. support-assistant")
+        version_id = os.environ.get("CLEARML_APP_VERSION") or os.environ.get("ARGS_VERSION")
+        if version_id:
+            return cls._load(project, name, version_id)
+        app_project = f"{project}/{name}"  # a normal, visible project: cost, GPU hours and tokens add up here
+        task = Task.current_task() or Task.init(
+            project_name=app_project, task_name=f"{name} run", task_type=Task.TaskTypes.custom,
+            auto_connect_frameworks=False, auto_resource_monitoring=False, auto_connect_arg_parser=False,
+            reuse_last_task_id=False)
+        session = task.session
+        cls._tag_project(session, task.project, description)
+        task.set_system_tags(sorted(set(task.get_system_tags() or []) | {VERSION_TAG}))
+        task.update_parameters({"App/name": name, "App/project": project})
+        # state, number, instance: system tags (see publish.set_state); a new version starts as a draft
+        task.set_system_tags(sorted(set(task.get_system_tags() or []) | {"app-state:draft"}))
+        app = cls(project, name, task, task, deployed=False)
+        print(f"clearml_app: {name} - new version {task.id}", flush=True)
+        return app
+
+    @classmethod
+    def _load(cls, project: str, name: str, version_id: str) -> "App":
+        instance = Task.current_task() or Task.init()
+        version = Task.get_task(task_id=version_id)
+        instance.set_system_tags(sorted(set(instance.get_system_tags() or []) | {INSTANCE_TAG}))
+        instance.update_parameters({"App/name": name, "App/project": project, "App/version_task": version_id})
+        app = cls(project, name, instance, version, deployed=True)
+        cfg = json.loads(version.get_configuration_object("App") or "{}")
+        app.prompts = cfg.get("prompts") or {}
+        print(f"clearml_app: {name} - serving version {version_id} ({app.version_number or 'draft'})", flush=True)
+        return app
+
+    @staticmethod
+    def _tag_project(session: Session, project_id: str, description: str) -> None:
+        proj = call(session, "projects", "get_all_ex", {"id": [project_id], "search_hidden": True,
+                                                         "only_fields": ["system_tags", "description"]})["projects"][0]
+        tags = set(proj.get("system_tags") or [])
+        if APP_TAG not in tags or "hidden" in tags or (description and description != proj.get("description")):
+            call(session, "projects", "update", {"project": project_id, "system_tags": sorted((tags | {APP_TAG}) - {"hidden"}),
+                                                 **({"description": description} if description else {})})
+
+    @property
+    def version_number(self) -> str:
+        tags = self.version_task.get_system_tags() or []
+        return next((t.split(":", 1)[1] for t in tags if t.startswith("app-number:")), "")
+
+    # ------------------------------------------------------------------ components
+    def service(self, key: str, name: str, kind: str, route: str | None = None, path: str = "") -> Component:
+        """A component that runs as an app instance in the app's project: an LLM or embedding deployment, a vector
+        store, guardrails. Found by its instance name; its address is its static route (stable across relaunches)."""
+        c = Component(self, key, kind, name, route, path)
+        project_id = self._project_id(self.project)
+        found = call(self.session, "tasks", "get_all_ex", {
+            "project": [project_id], "name": f"^{re.escape(name)}$", "search_hidden": True,
+            "status": ["in_progress", "queued", "created"], "order_by": ["-last_update"],
+            "only_fields": ["id", "status", "application.app_id"]}).get("tasks") or []
+        if found:
+            c.instance_id, c.instance_status = found[0]["id"], found[0]["status"]
+            c.app_id = (found[0].get("application") or {}).get("app_id")
+        if route:
+            routes = call(self.session, "routers", "get_routes", {"name": f"^{re.escape(route)}$"}).get("routes") or []
+            urls = (routes[0].get("urls") or []) if routes else []
+            c.base = (urls[0] if urls else "").rstrip("/")
+        if not c.instance_id:
+            raise PlatformError(f"component {key!r}: no running instance named {name!r} in project {self.project!r}")
+        if not c.base:
+            raise PlatformError(f"component {key!r}: {name} has no address yet (route {route!r})")
+        self.components[key] = c
+        self._save_config()
+        return c
+
+    def external(self, key: str, url: str, kind: str = "external") -> Component:
+        """An API outside the platform that the app calls (shown on the app's page; nothing is looked up)."""
+        c = Component(self, key, kind, url, None, "")
+        c.base = url.rstrip("/")
+        self.components[key] = c
+        self._save_config()
+        return c
+
+    def _project_id(self, name: str) -> str:
+        found = call(self.session, "projects", "get_all_ex", {"name": f"^{re.escape(name)}$", "search_hidden": True,
+                                                              "only_fields": ["id"]}).get("projects") or []
+        if not found:
+            raise PlatformError(f"project {name!r} not found")
+        return found[0]["id"]
+
+    def _router_token(self) -> str:
+        """One router token for exactly the routes this app's components are on, renewed before it expires."""
+        with self._lock:
+            if self._token and self._token[1] > time.time() + 3600:
+                return self._token[0]
+            names = sorted({c.route for c in self.components.values() if c.route})
+            routes = call(self.session, "routers", "get_routes", {}).get("routes") or []
+            ids = [r["id"] for r in routes if r["name"] in names]
+            token = call(self.session, "auth", "generate_endpoint_router_token", {
+                "label": f"{self.name} components", "expiration_sec": TOKEN_SECONDS, "endpoints": ids})["token"]
+            self._token = (token, time.time() + TOKEN_SECONDS)
+            return token
+
+    # ------------------------------------------------------------------ prompts, tools, tracing
+    def prompt(self, key: str, text: str) -> str:
+        """Record a prompt on the version, so a change shows as a diff between versions. Returns it unchanged
+        (in a published app, the published version's text)."""
+        if self.deployed:
+            return self.prompts.get(key, text)
+        self.prompts[key] = text
+        self._save_config()
+        return text
+
+    def trace(self, fn: Callable | None = None, *, kind: str = "chain", name: str | None = None):
+        """Decorator: record each call of this function as a span (retriever, llm, tool, embed, chain...)."""
+        def deco(f: Callable) -> Callable:
+            return self.tracer.wrap(f, name, kind)
+        return deco(fn) if fn else deco
+
+    def tool(self, fn: Callable | None = None, *, name: str | None = None):
+        """Decorator for a tool: traced as kind `tool` and listed on the version."""
+        def deco(f: Callable) -> Callable:
+            self.tools[name or f.__name__] = {"doc": (f.__doc__ or "").strip().split("\n")[0]}
+            self._save_config()
+            return self.tracer.wrap(f, name, "tool")
+        return deco(fn) if fn else deco
+
+    def tagged(self, *tags: str) -> tagged:
+        return tagged(*tags)
+
+    def _save_config(self) -> None:
+        if self.deployed:
+            return
+        cfg = {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
+               "components": {k: c.record() for k, c in self.components.items()},
+               "prompts": self.prompts, "tools": self.tools}
+        self.version_task.set_configuration_object("App", config_text=json.dumps(cfg, indent=2),
+                                                   description="The app's components, prompts and tools")
+
+    # ------------------------------------------------------------------ evaluate and publish
+    def evaluate(self, fn: Callable, eval_set: str, scorers: list, judge: Component | None = None) -> dict:
+        from .evals import run_eval
+        return run_eval(self, fn, eval_set, scorers, judge)
+
+    def eval_set(self, name: str, rows: list[dict] | None = None) -> str:
+        """The id of the eval set `name` (a ClearML Dataset in the app's project); with `rows`, a new version of it."""
+        from .evals import eval_set
+        return eval_set(self, name, rows)
+
+    def publish(self, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
+                page: str | None = None, min_scores: dict[str, float] | None = None) -> dict:
+        from .publish import publish
+        self.entrypoint = f"{entrypoint.__module__}:{entrypoint.__name__}"
+        self._save_config()
+        return publish(self, entrypoint, files, requirements, queue, page, min_scores)
+
+    def close(self) -> None:
+        self.tracer.close()
