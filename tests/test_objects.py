@@ -203,3 +203,24 @@ def test_an_unknown_strategy_is_refused():
     platform = FakePlatform()
     with pytest.raises(ValueError):
         _publish_with(platform, make_app(platform), strategy="yolo")
+
+
+def test_run_as_is_granted_exactly_what_the_version_uses():
+    from clearml_app import publish as P
+    platform = FakePlatform()
+    app = make_app(platform)
+    app.service("llm", route="chat")
+    app.use("prompt", "instructions", version=2, id="prompt-model-2")
+    app.use("dataset", "golden", id="ds-1")   # used to evaluate, not to serve: no access needed
+    v = app.create_version()
+    needed = P.access_needed(app, v, "app-triage")
+    assert needed == [("project", "proj-1", "read_write", "its project: traces, instances, scalars"),
+                      ("app", "app-triage", "read", "its catalogue app"),
+                      ("model", v["id"], "read", "its version"),
+                      ("route", "route-1", "read", "service chat"),
+                      ("model", "prompt-model-2", "read", "prompt instructions v2")]
+    P.grant(app, "svc-1", needed)
+    rules = [c[2] for c in platform.calls if c[:2] == ("permissions", "add_or_update_access_rule")]
+    assert [r["users"] for r in rules] == [["svc-1"]] * 5
+    assert len({r["id"] for r in rules}) == 5   # one rule per entity, stable across publishes
+    assert P.grant(app, "svc-1", needed) == [r["id"] for r in rules]

@@ -150,6 +150,34 @@ def _service_user(app, run_as: str) -> str:
     return match["id"]
 
 
+def access_needed(app: App, version: dict, application: str) -> list[tuple[str, str, str, str]]:
+    """What a published version needs to read or write, from what it recorded:
+    (entity type, entity id, permission, why). Nothing else is granted."""
+    needed = [("project", app.run_task.project, "read_write", "its project: traces, instances, scalars"),
+              ("app", application, "read", "its catalogue app"),
+              ("model", version["id"], "read", "its version")]
+    for ref in (version.get("design") or {}).get("uses") or []:
+        if ref.get("type") == "service" and ref.get("route_id"):
+            needed.append(("route", ref["route_id"], "read", f"service {ref['name']}"))
+        elif ref.get("type") == "prompt" and ref.get("id"):
+            needed.append(("model", ref["id"], "read", f"prompt {ref['name']} v{ref.get('version')}"))
+    return needed
+
+
+def grant(app: App, user_id: str, needed: list[tuple[str, str, str, str]]) -> list[str]:
+    """One access rule per entity for the identity (updated in place when publishing again)."""
+    import hashlib
+    ids = []
+    for entity_type, entity_id, permission, why in needed:
+        rule = hashlib.md5(f"{user_id}:{entity_type}:{entity_id}".encode()).hexdigest()
+        call(app.session, "permissions", "add_or_update_access_rule", {
+            "id": rule, "name": f"{app.name}: {why}"[:100], "description": f"granted by clearml_app publish to {user_id}",
+            "entity_type": entity_type, "entity_id": entity_id, "access_permission": permission,
+            "users": [user_id], "groups": []})
+        ids.append(rule)
+    return ids
+
+
 def publish(app: App, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
             page: str | None, min_scores: dict[str, float] | None, runtime: str | ModuleType | None = None,
             run_as: str | None = None, strategy: str = "rolling") -> dict:
@@ -182,6 +210,9 @@ def publish(app: App, entrypoint: Callable, files: list[str], requirements: list
     application = (up.get("app_ids") or [app_id])[0]
 
     older = [v for v in versions.all_versions(app) if v["state"] == "live" and v["id"] != version["id"]]
+    if run_as_id:
+        rules = grant(app, run_as_id, access_needed(app, version, application))
+        print(f"clearml_app: {len(rules)} access rules for {run_as}: what {app.name} {number} uses, nothing else", flush=True)
 
     def retire(vs: list[dict]) -> None:
         for v in vs:
