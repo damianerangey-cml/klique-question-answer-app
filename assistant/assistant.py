@@ -27,15 +27,9 @@ llm = app.service("llm", "chat-model", kind="llm", route="qa-chat-model", path="
 # private to this app
 vectors = app.subtask("vectors", image="qdrant/qdrant:v1.12.4", command="/qdrant/qdrant", working_dir="/qdrant",
                       port=6333)
-# the stock llama.cpp server image; the model file is fetched with huggingface_hub first. PIP_IGNORE_INSTALLED lets the
-# agent install itself next to the image's Debian-packaged Python modules
-FETCH = ("from huggingface_hub import hf_hub_download as get; import os; "
-         "os.symlink(get('nomic-ai/nomic-embed-text-v1.5-GGUF', 'nomic-embed-text-v1.5.Q4_K_M.gguf'), '/tmp/embed.gguf')")
-embedder = app.subtask("embedder", image="ghcr.io/ggml-org/llama.cpp:server", port=8081,
-                       requirements=["huggingface_hub"],
-                       container_args="-e PIP_IGNORE_INSTALLED=1 -e PIP_BREAK_SYSTEM_PACKAGES=1",
-                       command=f'sh -c "rm -f /tmp/embed.gguf; $SUBTASK_PYTHON -c \\"{FETCH}\\" && exec /app/llama-server '
-                               '--embedding --host 0.0.0.0 --port 8081 --alias embed -c 2048 -m /tmp/embed.gguf"')
+# the embedding model is the app's own Python service (embed_server.py), shipped with the subtask
+embedder = app.subtask("embedder", script=os.path.join(os.path.dirname(os.path.abspath(__file__)), "embed_server.py"),
+                       port=8081, env={"PORT": "8081"}, requirements=["fastembed", "fastapi", "uvicorn"])
 app.start_subtasks(queue=os.environ.get("QUEUE"))
 
 # the system prompt comes from the prompt registry: whichever version `production` points at

@@ -232,15 +232,23 @@ class App:
         return c
 
     # ------------------------------------------------------------------ subtasks
-    def subtask(self, name: str, image: str, port: int, command: str = "", env: dict[str, str] | None = None,
-                working_dir: str | None = None, queue: str | None = None,
-                requirements: list[str] | None = None, container_args: str = "") -> "Subtask":
+    def subtask(self, name: str, port: int, image: str = "python:3.11-slim", command: str = "",
+                script: str | None = None, env: dict[str, str] | None = None, working_dir: str | None = None,
+                queue: str | None = None, requirements: list[str] | None = None, container_args: str = "",
+                files: list[str] | None = None) -> "Subtask":
         """Declare a service only this app uses: started by the app's main task as a subtask, on the same network, with
         no external endpoint (see clearml_app.subtasks). `command` runs in `image` and listens on `port`.
-        `queue` defaults to the app's queue. `container_args`: docker-style arguments for the subtask's container
-        (`-e NAME=value` sets the agent's environment there)."""
+        Either a `command` in an `image` (any service), or a Python `script` of your own (shipped with the subtask and
+        run with its `requirements` installed). `queue` defaults to the app's queue. `container_args`: docker-style
+        arguments for the subtask's container (`-e NAME=value`). `files`: more local files shipped with it."""
         from .subtasks import Subtask
-        s = Subtask(self, name, image, command, port, env, working_dir, queue, requirements, container_args)
+        if not command and not script:
+            raise ValueError(f"subtask {name!r}: give a command (in an image) or a Python script")
+        files = list(files or [])
+        if script:
+            files.insert(0, script)
+            command = command or f"python {os.path.basename(script)}"
+        s = Subtask(self, name, image, command, port, env, working_dir, queue, requirements, container_args, files)
         self.subtasks[name] = s
         self.use("subtask", name, image=image, port=int(port))
         return s

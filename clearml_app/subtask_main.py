@@ -25,6 +25,14 @@ cwd = params.get("working_dir") or None
 env = {**os.environ, "SUBTASK_PYTHON": sys.executable, **json.loads(params.get("env") or "{}")}
 if not command or not port:
     sys.exit("subtask: command and port are required")
+# files the app shipped with this subtask (its own service code), written next to this script
+import base64  # noqa: E402
+for name, data in (globals().get("_SUBTASK_FILES") or {}).items():
+    with open(name, "wb") as f:
+        f.write(base64.b64decode(data))
+    print(f"subtask: wrote {name}", flush=True)
+if command[0] == "python":   # this task's Python, with the subtask's requirements installed
+    command[0] = sys.executable
 
 print(f"subtask: starting {command} in {cwd or os.getcwd()}", flush=True)
 proc = subprocess.Popen(command, cwd=cwd, env=env)

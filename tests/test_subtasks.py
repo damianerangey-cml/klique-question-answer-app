@@ -187,3 +187,25 @@ def test_the_overview_escapes_what_it_shows():
     app.name = "<script>x</script>"
     html = templates.overview_html(app)
     assert "<script>" not in html and "&lt;script&gt;" in html and "vectors" in html
+
+
+def test_a_subtask_can_be_your_own_python_service(tmp_path):
+    import base64 as b64
+    server = tmp_path / "embed_server.py"
+    server.write_text("print('serving')\n")
+    platform = Platform()
+    app = make_app(platform)
+    s = app.subtask("embedder", script=str(server), port=8081, requirements=["fastapi"])
+    app.start_subtasks(queue="cpu")
+    t = platform.tasks[s.task_id]
+    assert t["container"]["image"] == "python:3.11-slim"
+    assert {k: p["value"] for k, p in t["hyperparams"]["Subtask"].items()}["command"] == "python embed_server.py"
+    first = t["script"]["diff"].splitlines()[0]
+    shipped = json.loads(first.split("=", 1)[1])
+    assert b64.b64decode(shipped["embed_server.py"]).decode() == "print('serving')\n"
+    assert "fastapi" in t["script"]["requirements"]["pip"]
+
+
+def test_a_subtask_needs_a_command_or_a_script():
+    with pytest.raises(ValueError):
+        make_app(Platform()).subtask("x", port=1)

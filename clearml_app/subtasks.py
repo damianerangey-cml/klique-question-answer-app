@@ -41,11 +41,12 @@ class Subtask:
 
     def __init__(self, app: "App", name: str, image: str, command: str, port: int, env: dict[str, str] | None,
                  working_dir: str | None, queue: str | None, requirements: list[str] | None,
-                 container_args: str = ""):
+                 container_args: str = "", files: list[str] | None = None):
         self.app, self.name, self.image, self.command, self.port = app, name, image, command, int(port)
         self.env, self.working_dir, self.queue = dict(env or {}), working_dir, queue
         self.requirements = list(requirements or [])
         self.container_args = container_args
+        self.files = list(files or [])   # local files shipped with the subtask, written next to it before it starts
         self.task_id: str | None = None
         self._address: str | None = None
 
@@ -66,6 +67,13 @@ class Subtask:
         parent = self.app.task
         with open(SHIM) as f:
             shim = f.read()
+        if self.files:
+            import base64
+            shipped = {}
+            for path in self.files:
+                with open(path, "rb") as f:
+                    shipped[os.path.basename(path)] = base64.b64encode(f.read()).decode()
+            shim = f"_SUBTASK_FILES = {json.dumps(shipped)}\n" + shim
         params = {"command": self.command, "port": str(self.port), "working_dir": self.working_dir or "",
                   "env": json.dumps(self.env)}
         created = call(self.app.session, "tasks", "create", {

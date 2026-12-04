@@ -78,7 +78,7 @@ if args.publish:
     # the run's own subtasks have done their job (the evaluation): free their capacity before the instance starts its own
     app.stop_subtasks("evaluation done")
     result = app.publish(
-        assistant.answer, files=[os.path.join(HERE, "assistant.py")], requirements=["requests"], queue=args.queue,
+        assistant.answer, files=[os.path.join(HERE, "assistant.py"), os.path.join(HERE, "embed_server.py")], requirements=["requests"], queue=args.queue,
         run_as=os.environ.get("APP_RUN_AS") or None, page=os.path.join(HERE, "chat.html"),
         min_scores={"retrieval_recall": 0.5}, strategy=os.environ.get("APP_STRATEGY", "rolling"),
         dashboard=templates.service_health(),
