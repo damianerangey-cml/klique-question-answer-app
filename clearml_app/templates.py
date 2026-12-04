@@ -28,24 +28,17 @@ def column(title: str, metric: str, variant: str) -> dict:
     return {"title": title, "metric": metric, "variant": variant}
 
 
-def _overview_rows(app) -> int:
-    """Lines the overview takes: the heading, then one per subtask and per service."""
-    return 1 + len(getattr(app, "subtasks", {}) or {}) + len(getattr(app, "components", {}) or {})
-
-
 def _overview(app) -> dict:
-    """The overview, sized to its lines (24px each, plus padding)."""
-    return {"contents": [{"type": "html", "title": "", "text": "${hyperparams.App.overview.value}"}],
-            "style": {"height": f"{48 + 24 * _overview_rows(app)}px"}}
+    """The app's details: an untitled html line, first in the template, with no height of its own (the page fits it to
+    its content and shows it under the instance header)."""
+    return {"contents": [{"type": "html", "title": "", "text": "${hyperparams.App.overview.value}"}]}
 
 
 def _steps(app) -> dict:
-    """Where a request's time goes, from the instance's own traces (`App/steps`, kept by the runtime). Sized to the
-    app's traced functions: each is a row, plus the footer."""
-    rows = min(len(getattr(app, "steps", {}) or {}), STEP_ROWS)
+    """Where a request's time goes, from the instance's own traces (`App/steps`, kept by the runtime); fits its
+    content."""
     return {"contents": [{"type": "html", "title": "Where a request's time goes",
-                          "text": "${hyperparams.App.steps.value}"}],
-            "style": {"height": f"{96 + 28 * max(rows, 1)}px"}}
+                          "text": "${hyperparams.App.steps.value}"}]}
 
 
 def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True, steps: bool = True) -> callable:
@@ -96,14 +89,14 @@ def overview_html(app: "App") -> str:
     who = app.identity.get("name") or "?"
     pinned = [f"{u['type']} {e(u['name'])}" + (f" v{e(str(u['version']))}" if u.get("version") else "")
               for u in app.uses.values() if u["type"] in ("prompt", "dataset", "model")]
-    muted = "opacity:.72"
-    head = (f"<b>{e(app.name)}</b> {e(app.version_number or '')}"
+    muted = "opacity:.7"
+    head = (f'<span style="font-weight:600">{e(app.name)} {e(app.version_number or "")}</span>'
             f'<span style="{muted}"> &middot; runs as {e(who)}'
             + "".join(f" &middot; {p}" for p in pinned) + "</span>")
     lines = []
     for s in app.subtasks.values():
         name = f'<a href="/projects/*/tasks/{e(s.task_id)}/output/log" target="_top">{e(s.name)}</a>' if s.task_id \
-            else f"<b>{e(s.name)}</b>"
+            else e(s.name)
         where = f"on {e(s._address)}" if s._address else "and is starting"
         lines.append(f'{name}<span style="{muted}"> runs {e(s.image)} {where}</span>')
     for c in app.components.values():
@@ -113,8 +106,8 @@ def overview_html(app: "App") -> str:
             where = f"reached at {e(c.base)}"
         else:
             where = "not resolved yet"
-        lines.append(f'<b>{e(c.name)}</b><span style="{muted}"> ({e(c.kind)}) is {where}</span>')
-    return ('<div style="font-size:13px;line-height:24px;color:inherit">'
+        lines.append(f'{e(c.name)}<span style="{muted}"> ({e(c.kind)}) is {where}</span>')
+    return ('<div style="font-size:15px;line-height:1.9;color:inherit">'
             + "".join(f"<div>{x}</div>" for x in [head, *lines]) + "</div>")
 
 
@@ -171,30 +164,39 @@ def step_summary(traces: list[dict]) -> dict:
             "rated": len(rated), "up": sum(1 for x in rated if x > 0), "steps": steps}
 
 
+KIND_COLOURS = {"chain": "#AFA9EC", "llm": "#7F77DD", "retriever": "#5DCAA5", "embed": "#85B7EB",
+                "tool": "#EF9F27"}   # by the span's recorded kind; anything else is grey
+OTHER_COLOUR = "#B4B2A9"
+
+
 def steps_html(traces: list[dict] | None, tracing: str = "clearml") -> str:
-    """`App/steps`: the step tree as rows with a bar each, sized against the longest top-level step."""
+    """`App/steps`: the step tree as rows - name, a bar against the longest top-level step (coloured by the span's
+    kind), the median time, and under the bar what the step used."""
     e = html.escape
-    style = 'style="font-size:13px;line-height:1.5;color:inherit"'
+    style = 'style="font-size:14px;line-height:1.5;color:inherit"'
     if tracing == "off":
-        return f"<div {style}>Tracing is off for this instance, so no steps are recorded.</div>"
+        return f"<div {style}>Tracing is off for this instance.</div>"
     s = step_summary(traces or [])
     if not s["steps"]:
-        return f"<div {style}>No requests traced yet.</div>"
+        return f"<div {style}>No requests yet.</div>"
     top = max((x["median_ms"] for x in s["steps"] if len(x["path"]) == 1), default=1.0) or 1.0
+    grid = "display:grid;grid-template-columns:minmax(120px,18%) minmax(0,1fr) 80px;column-gap:16px;align-items:center"
     rows = []
     for x in s["steps"][:STEP_ROWS]:
         depth = len(x["path"]) - 1
-        width = max(0.4, min(100.0, 100.0 * x["median_ms"] / top))
-        used = ", ".join(e(_ref_label(u)) for u in x["uses"])
-        err = f' &middot; {x["errors"]} failed' if x["errors"] else ""
+        width = max(0.3, min(100.0, 100.0 * x["median_ms"] / top))
+        colour = KIND_COLOURS.get(x["kind"], OTHER_COLOUR)
+        err = f'<div style="font-size:12px;color:#E24B4A">{x["errors"]} failed</div>' if x["errors"] else ""
         rows.append(
-            '<div style="display:grid;grid-template-columns:minmax(120px,22%) minmax(0,1fr) 72px;gap:10px;'
-            'align-items:center;min-height:28px">'
-            f'<div style="padding-left:{14 * depth}px;{"font-weight:600" if depth == 0 else ""}">{e(x["path"][-1])}'
-            + (f'<div style="font-size:11px;opacity:.65;line-height:1.2">used {used}</div>' if used else "")
-            + f'</div><div style="height:10px;border-radius:3px;background:currentColor;opacity:{.55 if depth else .8};'
-            f'width:{width:.1f}%"></div><div style="text-align:right">{_ms(x["median_ms"])}{err}</div></div>')
+            f'<div style="{grid};margin-top:{10 if depth == 0 else 6}px">'
+            f'<div style="padding-left:{16 * depth}px;{"font-weight:600" if depth == 0 else ""}">{e(x["path"][-1])}</div>'
+            f'<div style="height:14px;border-radius:4px;background:{colour};width:{width:.1f}%;min-width:3px"></div>'
+            f'<div style="text-align:right">{_ms(x["median_ms"])}{err}</div></div>')
+        if x["uses"]:
+            used = ", ".join(e(_ref_label(u)) for u in x["uses"])
+            rows.append(f'<div style="{grid}"><div></div><div style="font-size:13px;opacity:.7;padding-left:2px">'
+                        f'used {used}</div><div></div></div>')
     n = s["requests"]
     foot = (f"Median of the last {n} request{'s' if n != 1 else ''} &middot; {s['errors']} failed &middot; "
             + (f"{s['up']} of {s['rated']} rated up" if s["rated"] else "none rated yet"))
-    return f'<div {style}>{"".join(rows)}<div style="margin-top:8px;opacity:.65">{foot}</div></div>'
+    return f'<div {style}>{"".join(rows)}<div style="margin-top:12px;font-size:13px;opacity:.7">{foot}</div></div>'

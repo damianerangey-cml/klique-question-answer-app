@@ -45,7 +45,7 @@ def test_depth_is_capped():
 
 
 def test_steps_html_says_what_it_has_and_escapes():
-    assert "No requests traced yet" in templates.steps_html([])
+    assert "No requests yet" in templates.steps_html([])
     assert "Tracing is off" in templates.steps_html([], tracing="off")
     t = trace(0, 40, 900)
     t["spans"][1]["name"] = "<script>x</script>"
@@ -69,10 +69,10 @@ def test_the_overview_reads_as_sentences_with_no_header_row():
     app.use("prompt", "system", version=3, id="p1")
     out = templates.overview_html(app)
     assert "<th" not in out and "<table" not in out
-    assert "prompt system v3" in out and "index</b>" in out and "runs search:1 and is starting" in out
+    assert "prompt system v3" in out and "<div>index<span" in out and "runs search:1 and is starting" in out
 
 
-def test_the_template_sizes_the_steps_panel_to_the_apps_traced_functions():
+def test_the_html_panels_fit_their_content_and_the_details_come_first():
     app = make_app(FakePlatform())
 
     @app.trace(kind="retriever")
@@ -86,6 +86,13 @@ def test_the_template_sizes_the_steps_panel_to_the_apps_traced_functions():
 
     assert app.steps == {"lookup": "retriever", "status": "tool"}
     lines = templates.service_health()(app)
-    panel = next(line for line in lines if "App.steps" in line["contents"][0].get("text", ""))
-    assert panel["style"]["height"] == f"{96 + 28 * 2}px"
-    assert "steps" not in str(templates.service_health(steps=False)(app))
+    first = lines[0]["contents"]
+    assert len(first) == 1 and first[0]["type"] == "html" and not first[0]["title"]     # the details line
+    html_lines = [line for line in lines if all(c["type"] == "html" for c in line["contents"])]
+    assert len(html_lines) == 2 and all("style" not in line for line in html_lines)    # no set height
+    assert "App.steps" not in str(templates.service_health(steps=False)(app))
+
+
+def test_bars_are_coloured_by_the_spans_recorded_kind():
+    out = templates.steps_html([trace(0, 40, 900)])
+    assert templates.KIND_COLOURS["retriever"] in out and templates.KIND_COLOURS["llm"] in out
