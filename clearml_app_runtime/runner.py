@@ -36,7 +36,7 @@ api = FastAPI(title=app.name)
 
 @api.get("/health")
 def health():
-    return {"ok": True, "app": app.name, "version": app.version_number, "version_task": app.version_task.id}
+    return {"ok": True, "app": app.name, "version": app.version_number, "version_id": (app.version or {}).get("id"), "identity": app.identity.get("name")}
 
 
 @api.post("/invoke")

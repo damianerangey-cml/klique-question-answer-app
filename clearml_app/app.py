@@ -1,9 +1,10 @@
-"""The App object: register, declare components, trace, evaluate, publish.
+"""The App object: register, declare what it uses, trace, evaluate, version, publish.
 
 Two modes, one code path:
-  * development - `python my_app.py` on a laptop or as a task. `App.create` makes a new version (a task) for the run.
-  * deployed    - the published app's runner sets CLEARML_APP_VERSION. `App.create` then loads that version instead
-                  of making one, and records traces on the running instance's own task.
+  * development - `python my_app.py` on a laptop or as a task. `App.create` starts a run (a task tagged `app-run`).
+                  A run becomes a version only when you say so: `app.create_version()` or `app.publish()`.
+  * deployed    - the runtime sets CLEARML_APP_VERSION (a version id). `App.create` loads that version's snapshot
+                  instead of starting a run, and records traces on the running instance's own task.
 """
 from __future__ import annotations
 
@@ -17,10 +18,11 @@ from typing import Any, Callable
 from clearml import Task
 from clearml.backend_api import Session
 
+from . import versions
 from .trace import Tracer, mark_use, ref_key, tagged
 
 APP_TAG = "app"
-VERSION_TAG = "app-version"
+RUN_TAG = versions.RUN_TAG
 INSTANCE_TAG = "app-instance"
 TOKEN_SECONDS = 2 * 24 * 3600
 
@@ -60,6 +62,7 @@ class Component:
 
     def __init__(self, app: "App", key: str, kind: str, name: str, route: str | None, path: str):
         self.app, self.key, self.kind, self.name, self.route, self.path = app, key, kind, name, route, path
+        self.route_id: str | None = None  # the stable identity of a service: its route outlives any instance
         self.instance_id: str | None = None
         self.instance_status: str | None = None
         self.app_id: str | None = None
@@ -96,17 +99,18 @@ class Component:
 class App:
     """An AI app on ClearML. Create one per script with `App.create(project=..., name=...)`."""
 
-    def __init__(self, project: str, name: str, task: Task, version_task: Task, deployed: bool,
-                 tracing: str | None = None):
+    def __init__(self, project: str, name: str, task: Task, deployed: bool, tracing: str | None = None,
+                 version: dict | None = None):
         self.project, self.name = project, name
-        self.task = task                  # where traces go: the version's run, or the running instance
-        self.version_task = version_task  # the version this code is
+        self.task = task            # where traces go: this run, or the running instance
+        self.run_task = task        # the run (deployed: the instance)
+        self.version = version      # the version this code is: None for a run until create_version()
         self.deployed = deployed
         self.session: Session = task.session
         self.components: dict[str, Component] = {}
         self.prompts: dict[str, dict] = {}  # name -> the registry version this run loaded
         self.uses: dict[str, dict] = {}     # "<type>:<name>" -> the reference, as the version records it
-        self._version_cfg: dict = {}        # deployed: the published version's recorded config
+        self._version_cfg: dict = (version or {}).get("design") or {}  # the version's snapshot
         self.tools: dict[str, dict] = {}
         self.entrypoint: str | None = None
         self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
@@ -117,8 +121,7 @@ class App:
     # ------------------------------------------------------------------ register
     @classmethod
     def create(cls, project: str, name: str, description: str = "", tracing: str | None = None) -> "App":
-        """Register the app (once) and start a new version for this run - or, inside a published app, load the
-        version that was published.
+        """Register the app (once) and start a run - or, inside a published app, load the version it serves.
 
         `tracing` - where spans go: `clearml` (default: kept on the version), `export` (OpenTelemetry only, nothing
         written to ClearML) or `off`. Default: CLEARML_APP_TRACING, else `clearml`. See clearml_app.trace."""
@@ -134,24 +137,22 @@ class App:
             reuse_last_task_id=False)
         session = task.session
         cls._tag_project(session, task.project, description)
-        task.set_system_tags(sorted(set(task.get_system_tags() or []) | {VERSION_TAG}))
+        task.set_system_tags(sorted(set(task.get_system_tags() or []) | {RUN_TAG}))
         task.update_parameters({"App/name": name, "App/project": project})
-        # state, number, instance: system tags (see publish.set_state); a new version starts as a draft
-        task.set_system_tags(sorted(set(task.get_system_tags() or []) | {"app-state:draft"}))
-        app = cls(project, name, task, task, deployed=False, tracing=tracing)
-        print(f"clearml_app: {name} - new version {task.id}", flush=True)
+        app = cls(project, name, task, deployed=False, tracing=tracing)
+        print(f"clearml_app: {name} - run {task.id} (a version only when you create or publish one)", flush=True)
         return app
 
     @classmethod
     def _load(cls, project: str, name: str, version_id: str, tracing: str | None = None) -> "App":
         instance = Task.current_task() or Task.init()
-        version = Task.get_task(task_id=version_id)
+        version = versions.load(instance.session, version_id)
         instance.set_system_tags(sorted(set(instance.get_system_tags() or []) | {INSTANCE_TAG}))
-        instance.update_parameters({"App/name": name, "App/project": project, "App/version_task": version_id})
-        app = cls(project, name, instance, version, deployed=True, tracing=tracing)
-        cfg = json.loads(version.get_configuration_object("App") or "{}")
-        app._version_cfg = cfg
-        print(f"clearml_app: {name} - serving version {version_id} ({app.version_number or 'draft'})", flush=True)
+        app = cls(project, name, instance, deployed=True, tracing=tracing, version=version)
+        who = app.identity
+        instance.update_parameters({"App/name": name, "App/project": project, "App/version": version_id,
+                                    "App/version_number": version["number"], "App/identity": who.get("name", "")})
+        print(f"clearml_app: {name} - serving version {version['number']} ({version_id}) as {who.get('name')}", flush=True)
         return app
 
     @staticmethod
@@ -165,35 +166,58 @@ class App:
 
     @property
     def version_number(self) -> str:
-        tags = self.version_task.get_system_tags() or []
-        return next((t.split(":", 1)[1] for t in tags if t.startswith("app-number:")), "")
+        return (self.version or {}).get("number", "")
+
+    @property
+    def identity(self) -> dict:
+        """Who this process acts as on the platform (the user or service user behind its credentials)."""
+        if getattr(self, "_identity", None) is None:
+            try:
+                user = call(self.session, "users", "get_current_user", {}).get("user") or {}
+                self._identity = {"id": user.get("id"), "name": user.get("name"), "role": user.get("role")}
+            except PlatformError:
+                return {}
+        return self._identity
 
     # ------------------------------------------------------------------ components
-    def service(self, key: str, name: str, kind: str, route: str | None = None, path: str = "",
-                project: str | None = None) -> Component:
-        """A component that runs as an app instance: a model deployment, a vector store, any service. Found by its
-        instance name in `project` (default: the app's own project); its address is its route (stable across
-        relaunches)."""
-        c = Component(self, key, kind, name, route, path)
+    def service(self, key: str, name: str | None = None, kind: str = "service", route: str | None = None,
+                path: str = "", project: str | None = None, route_id: str | None = None) -> Component:
+        """A service the app calls: a model deployment, a vector store, any running app instance.
+
+        Identified by its route (`route` name or `route_id`): the route is what stays the same when the instance
+        behind it is relaunched or replaced, so the version records the route's id and the platform says which
+        instance serves it now. `name` is a label (default: the route's name). Without a route, the instance is
+        found by its task name in `project` - a fallback, not a stable identity."""
+        c = Component(self, key, kind, name or route or "", route, path)
         c.project = project or self.project
-        project_id = self._project_id(c.project)
-        found = call(self.session, "tasks", "get_all_ex", {
-            "project": [project_id], "name": f"^{re.escape(name)}$", "search_hidden": True,
-            "status": ["in_progress", "queued", "created"], "order_by": ["-last_update"],
-            "only_fields": ["id", "status", "application.app_id"]}).get("tasks") or []
-        if found:
-            c.instance_id, c.instance_status = found[0]["id"], found[0]["status"]
-            c.app_id = (found[0].get("application") or {}).get("app_id")
-        if route:
-            routes = call(self.session, "routers", "get_routes", {"name": f"^{re.escape(route)}$"}).get("routes") or []
-            urls = (routes[0].get("urls") or []) if routes else []
-            c.base = (urls[0] if urls else "").rstrip("/")
-        if not c.instance_id:
-            raise PlatformError(f"component {key!r}: no running instance named {name!r} in project {c.project!r}")
-        if not c.base:
-            raise PlatformError(f"component {key!r}: {name} has no address yet (route {route!r})")
+        if route or route_id:
+            body = {"id": [route_id]} if route_id else {"name": f"^{re.escape(route)}$"}
+            found = call(self.session, "routers", "get_routes", body).get("routes") or []
+            if not found:
+                raise PlatformError(f"service {key!r}: no route {route_id or route!r}")
+            r = found[0]
+            c.route, c.route_id, c.name = r["name"], r["id"], name or r["name"]
+            serving = r.get("tasks") or []
+            if serving:
+                c.instance_id, c.app_id = serving[0].get("id"), serving[0].get("app_id")
+            c.base = ((r.get("urls") or [""])[0]).rstrip("/")
+            if not c.base:
+                raise PlatformError(f"service {key!r}: route {c.route!r} has no instance serving it yet")
+        else:
+            found = call(self.session, "tasks", "get_all_ex", {
+                "project": [self._project_id(c.project)], "name": f"^{re.escape(c.name)}$", "search_hidden": True,
+                "status": ["in_progress", "queued", "created"], "order_by": ["-last_update"],
+                "only_fields": ["id", "status", "application.app_id"]}).get("tasks") or []
+            if not found:
+                raise PlatformError(f"service {key!r}: no running instance named {c.name!r} in project {c.project!r}")
+            c.instance_id, c.app_id = found[0]["id"], (found[0].get("application") or {}).get("app_id")
+            info = call(self.session, "apps", "get_instance_info", {"instance": c.instance_id}).get("info") or {}
+            c.base = (next(iter(info.get("routes") or []), {}).get("url") or "").rstrip("/")
+            if not c.base:
+                raise PlatformError(f"service {key!r}: {c.name} has no address yet")
         self.components[key] = c
-        self.use("service", name, id=c.instance_id, kind=kind, project=c.project, app_id=c.app_id, route=route)
+        self.use("service", c.name, id=c.route_id or c.instance_id, kind=kind, route=c.route, route_id=c.route_id,
+                 instance_id=c.instance_id, app_id=c.app_id, project=None if c.route_id else c.project)
         return c
 
     def external(self, key: str, url: str, kind: str = "external") -> Component:
@@ -233,9 +257,11 @@ class App:
         with self._lock:
             if self._token and self._token[1] > time.time() + 3600:
                 return self._token[0]
-            names = sorted({c.route for c in self.components.values() if c.route})
-            routes = call(self.session, "routers", "get_routes", {}).get("routes") or []
-            ids = [r["id"] for r in routes if r["name"] in names]
+            ids = sorted({c.route_id for c in self.components.values() if c.route_id})
+            names = sorted({c.route for c in self.components.values() if c.route and not c.route_id})
+            if names:
+                routes = call(self.session, "routers", "get_routes", {}).get("routes") or []
+                ids += [r["id"] for r in routes if r["name"] in names]
             token = call(self.session, "auth", "generate_endpoint_router_token", {
                 "label": f"{self.name} components", "expiration_sec": TOKEN_SECONDS, "endpoints": ids})["token"]
             self._token = (token, time.time() + TOKEN_SECONDS)
@@ -273,15 +299,16 @@ class App:
     def tagged(self, *tags: str) -> tagged:
         return tagged(*tags)
 
+    def config(self) -> dict:
+        """What this run recorded: the snapshot a version keeps."""
+        return {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
+                "inputs": getattr(self, "entrypoint_inputs", None), "uses": list(self.uses.values()), "tools": self.tools}
+
     def _save_config(self) -> None:
         if self.deployed:
             return
-        cfg = {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
-               "inputs": getattr(self, "entrypoint_inputs", None),
-               "components": {k: c.record() for k, c in self.components.items()},
-               "uses": list(self.uses.values()), "prompts": self.prompts, "tools": self.tools}
-        self.version_task.set_configuration_object("App", config_text=json.dumps(cfg, indent=2, default=str),
-                                                   description="What the app version uses, its entrypoint and tools")
+        self.run_task.set_configuration_object("App", config_text=json.dumps(self.config(), indent=2, default=str),
+                                               description="What this run uses, its entrypoint and tools")
 
     # ------------------------------------------------------------------ evaluate and publish
     def evaluate(self, fn: Callable, eval_set: str, scorers: list, judge: Component | None = None) -> dict:
@@ -293,15 +320,36 @@ class App:
         from .evals import eval_set
         return eval_set(self, name, rows)
 
-    def publish(self, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
-                page: str | None = None, min_scores: dict[str, float] | None = None, runtime=None) -> dict:
-        """Upload this version's code as the app's next version and start it. `runtime` is what serves it on the
-        platform (default `clearml_app_runtime`; any module meeting the runtime contract)."""
-        from .publish import publish
+    def set_entrypoint(self, entrypoint: Callable) -> None:
+        """The function a published version serves; its parameters are recorded as the version's inputs."""
         self.entrypoint = f"{entrypoint.__module__}:{entrypoint.__name__}"
         self.entrypoint_inputs = _signature(entrypoint)
         self._save_config()
-        return publish(self, entrypoint, files, requirements, queue, page, min_scores, runtime)
+
+    def create_version(self, entrypoint: Callable | None = None, comment: str = "") -> dict:
+        """Register this run as the app's next version: an immutable snapshot (code reference, what it uses,
+        entrypoint and inputs, its eval scores), state `registered`. Nothing is deployed."""
+        if self.deployed:
+            raise PlatformError("a version is created from a run, not from a published app")
+        if entrypoint is not None:
+            self.set_entrypoint(entrypoint)
+        self.tracer.flush(wait=True)
+        self.version = versions.create(self, comment)
+        self._version_cfg = self.version["design"]
+        return self.version
+
+    def publish(self, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
+                page: str | None = None, min_scores: dict[str, float] | None = None, runtime=None,
+                run_as: str | None = None, strategy: str = "rolling") -> dict:
+        """Deploy a version of this app: this run's version (created now if there is none) is uploaded as the
+        app's next catalogue version and started; the live one is replaced once it answers.
+
+        `runtime` - what serves it (default `clearml_app_runtime`; any module meeting the runtime contract).
+        `run_as`  - a service user (name or id) the instance runs as, instead of the caller.
+        `strategy` - `rolling` (default: the new instance answers before the live one stops; needs room for both)
+                     or `recreate` (the live one stops first: for a pool with no room to spare)."""
+        from .publish import publish
+        return publish(self, entrypoint, files, requirements, queue, page, min_scores, runtime, run_as, strategy)
 
     def close(self) -> None:
         self.tracer.close()

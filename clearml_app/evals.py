@@ -88,7 +88,7 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
             **scores})
         print(f"eval {i + 1}/{len(rows)}: " + ", ".join(f"{k}={v}" for k, v in scores.items()), flush=True)
 
-    log = app.version_task.get_logger()
+    log = app.run_task.get_logger()
     summary = {}
     for n in names:
         vals = [r[n] for r in results if r[n] is not None]
@@ -106,7 +106,7 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
     except ImportError:
         pass
     app.use("dataset", name, version=getattr(ds, "version", None), id=ds.id, role="eval set")
-    app.version_task.update_parameters({"App/eval_set": f"{name}@{ds.id}", "App/eval_questions": str(len(rows))})
+    app.run_task.update_parameters({"App/eval_set": f"{name}@{ds.id}", "App/eval_questions": str(len(rows))})
     app.last_eval = summary
     app.tracer.flush(wait=True)
     print("eval summary: " + ", ".join(f"{k}={v:.3f}" for k, v in summary.items()), flush=True)
