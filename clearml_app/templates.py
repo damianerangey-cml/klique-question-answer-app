@@ -31,9 +31,14 @@ def service_health(graphs: Iterable[tuple[str, list[str]]] = REQUEST_GRAPHS, log
     def lines(columns: list[dict]) -> list[dict]:
         out = [{"contents": [{"type": "html", "title": "Overview", "text": "${hyperparams.App.overview.value}"}],
                 "style": {"height": "260px"}}]
-        if columns:
-            out.append({"contents": [{"type": "scalar", "title": c["title"], "metric": c["metric"],
-                                      "variant": c["variant"]} for c in columns[:4]]})
+        # the columns as tiles, at most three to a line and the lines balanced (4 -> 2 + 2, 5 -> 3 + 2)
+        tiles = [{"type": "scalar", "title": c["title"], "metric": c["metric"], "variant": c["variant"]}
+                 for c in columns[:6]]
+        rows = -(-len(tiles) // 3)
+        for i in range(rows):
+            per = -(-len(tiles) // rows)
+            if tiles[i * per:(i + 1) * per]:
+                out.append({"contents": tiles[i * per:(i + 1) * per], "style": {"height": "110px"}})
         for metric, variants in graphs:
             out.append({"contents": [{"type": "scalar-histogram", "title": f"{metric}: {', '.join(variants)}",
                                       "metric": metric, "variants": list(variants)}]})

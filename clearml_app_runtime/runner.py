@@ -50,9 +50,11 @@ def _report_requests():
         with _window_lock:
             done, _window[:] = list(_window), []
         lat = sorted(ms for ms, _ in done)
-        pick = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))] if lat else 0.0  # noqa: E731
-        for series, value in (("latency_p50_ms", pick(0.5)), ("latency_p95_ms", pick(0.95)),
-                              ("per_minute", float(len(done))), ("errors", float(sum(1 for _, err in done if err)))):
+        pick = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))]  # noqa: E731
+        values = [("per_minute", float(len(done))), ("errors", float(sum(1 for _, err in done if err)))]
+        if lat:   # a quiet minute has no latency: report nothing rather than 0, so the latest value stays real
+            values += [("latency_p50_ms", pick(0.5)), ("latency_p95_ms", pick(0.95))]
+        for series, value in values:
             logger.report_scalar(title="requests", series=series, value=value, iteration=minute)
         minute += 1
 
