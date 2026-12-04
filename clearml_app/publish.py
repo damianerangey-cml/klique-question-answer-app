@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import base64
 import importlib
+import json
 import os
 import re
 import time
 from types import ModuleType
 from typing import Callable
 
-from . import versions
+from . import templates, versions
 from .app import App, PlatformError, call
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,11 +40,25 @@ def load_runtime(runtime: str | ModuleType | None) -> ModuleType:
 
 
 def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[str], runtime: ModuleType,
-          version_id: str) -> str:
+          version_id: str, dashboard: list[dict] | None = None) -> str:
     port = int(runtime.PORT)
+    # JSON is HOCON: the template's lines go in as they are (ASCII only - the manifest parser rejects anything else)
+    lines = json.dumps(dashboard if dashboard is not None else templates.minimal()(app.columns), ensure_ascii=True)
     pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "opentelemetry-sdk>=1.25", *runtime.REQUIREMENTS, *requirements])
     desc = (app.run_task.comment or f"{app.name} {version}, from run {app.run_task.id}")
     desc = desc.encode("ascii", "replace").decode().replace('"', "'")[:300]
+    subtask_entry = "" if not app.subtasks else f'''
+    {{
+      name: subtask_queue
+      title: "Where its subtasks run"
+      type: dropdown
+      autocomplete: true
+      required: true
+      default: "{queue}"
+      info: "{len(app.subtasks)} internal service(s): {", ".join(sorted(app.subtasks))}. Same queue as the app unless changed."
+      choices {{ source: queue, value_field: name, display_field: [display_name, name] }}
+      target {{ field: hyperparams, section: Args, name: subtask_queue }}
+    }}'''
     # ASCII only: the manifest parser rejects anything else
     return f'''id: "{app_id}"
 name: "{app.name}"
@@ -84,16 +99,11 @@ wizard {{
       default: "{version_id}"
       info: "The version of {app.name} this instance serves. Publishing a new version changes it."
       target {{ field: hyperparams, section: Args, name: version }}
-    }}
+    }}{subtask_entry}
   ]
 }}
 
-dashboard {{
-  lines: [
-    {{ contents: [ {{ type: html, title: "Open", text: """<a href="${{hyperparams.dashboard.browser_endpoint.value}}">${{hyperparams.dashboard.browser_endpoint.value}}</a>""" }} ] }}
-    {{ contents: [ {{ type: log, title: "Log" }} ] }}
-  ]
-}}
+dashboard {{ lines: {lines} }}
 '''
 
 
@@ -199,16 +209,116 @@ def grant(app: App, user_id: str, needed: list[tuple[str, str, str, str]]) -> li
     return ids
 
 
+class AppSpec:
+    """What an app is, apart from any one instance of it: its code, its entrypoint, what serves it, its instance page
+    and its instance-table columns. `create()` registers it (the version, and the catalogue app it is uploaded as);
+    `launch()` starts an instance of it. `App.publish()` does both.
+
+        spec = AppSpec(app, assistant.answer, files=[...], requirements=["requests"],
+                       dashboard=templates.service_health(), columns=[templates.column("p95 ms", "requests", "latency_p95_ms")])
+        spec.create()
+        spec.launch(queue="cpu")
+    """
+
+    def __init__(self, app: App, entrypoint: Callable, files: list[str], requirements: list[str] | None = None,
+                 page: str | None = None, runtime: str | ModuleType | None = None, dashboard=None,
+                 columns: list[dict] | None = None):
+        if app.deployed:
+            raise PlatformError("an app is created from a development run, not from a published app")
+        self.app, self.entrypoint, self.files = app, entrypoint, list(files)
+        self.requirements, self.page = list(requirements or []), page
+        self.runtime = load_runtime(runtime)
+        self.dashboard = dashboard or templates.service_health()
+        if columns is not None:
+            app.columns = list(columns)
+        self.version: dict | None = None
+        self.application: str | None = None
+
+    def create(self, queue: str = "", comment: str = "") -> dict:
+        """Register this run as the app's next version and upload it as the catalogue app `app-<name>`. Nothing runs."""
+        app, fn = self.app, self.entrypoint
+        module = fn.__module__  # the decorated function keeps its own module name (functools.wraps)
+        if module == "__main__":
+            raise PlatformError("create the app with the entrypoint imported from its module")
+        app.set_entrypoint(fn)
+        self.version = app.version or app.create_version(comment=comment)
+        number, app_id = self.version["number"], f"app-{app.name}"
+        up = call(app.session, "apps", "upload_custom_app", {
+            "config": base64.b64encode(_conf(app, app_id, number, queue, self.requirements, self.runtime,
+                                             self.version["id"], self.dashboard(app.columns)).encode()).decode(),
+            "execution_files": _files(self.files, self.page, module, fn.__name__, self.runtime),
+            "update_existing": True, "make_latest": True})
+        self.application = (up.get("app_ids") or [app_id])[0]
+        versions.set_state(app.session, self.version, application=self.application)
+        print(f"clearml_app: {app.name} {number} created as app {self.application}", flush=True)
+        return {"version": number, "version_id": self.version["id"], "application": self.application}
+
+    def launch(self, queue: str, run_as: str | None = None, strategy: str = "rolling",
+               run_as_id: str | None = None) -> dict:
+        """Start an instance of the created version. `rolling`: the live instance stops once the new one answers;
+        `recreate`: it stops first. `run_as`: a service user the instance runs as."""
+        if strategy not in STRATEGIES:
+            raise ValueError(f"strategy must be one of {', '.join(STRATEGIES)}")
+        if not self.version or not self.application:
+            raise PlatformError("launch: create() the app first")
+        app, version, application = self.app, self.version, self.application
+        number = version["number"]
+        if run_as and not run_as_id:
+            run_as_id = _service_user(app, run_as)
+            check_can_run(app, run_as_id, queue)
+        versions.set_state(app.session, version, state="publishing")
+        older = [v for v in versions.all_versions(app) if v["state"] == "live" and v["id"] != version["id"]]
+        if run_as_id:
+            rules = grant(app, run_as_id, access_needed(app, version, application))
+            print(f"clearml_app: {len(rules)} access rules for {run_as}: what {app.name} {number} uses, nothing else", flush=True)
+
+        def retire(vs: list[dict]) -> None:
+            for v in vs:
+                old_instance = next((x.split(":", 1)[1] for x in v["tags"] if x.startswith("app-instance-id:")), "")
+                if old_instance:
+                    call(app.session, "tasks", "stop", {"task": old_instance, "force": True,
+                                                        "status_reason": f"replaced by {app.name} {number}"})
+                versions.set_state(app.session, v, state="retired")
+
+        if strategy == "recreate":  # a full pool: free the live instance's capacity first (the app is down meanwhile)
+            retire(older)
+            older = []
+        params = {"queue": queue, "version": version["id"], "task_name": f"{app.name} {number}"}
+        if app.subtasks:
+            params["subtask_queue"] = queue
+        launch = {"app": application, "launch_params": params}
+        # the instance belongs to whoever launches it: a service user when run_as is given
+        headers = {"X-ClearML-Impersonate-As": run_as_id} if run_as_id else None
+        r = app.session.send_request("apps", "launch_instance", json=launch, headers=headers)
+        if r.status_code != 200:
+            versions.set_state(app.session, version, state="failed")
+            raise PlatformError(f"apps.launch_instance: {r.json().get('meta', {}).get('result_msg') or r.status_code}")
+        instance = r.json()["data"]["instance"]
+        print(f"clearml_app: launched instance {instance}; waiting for it to answer", flush=True)
+        try:
+            url = _wait_until_up(app, instance, queue)
+        except PlatformError:
+            versions.set_state(app.session, version, state="failed", instance_id=instance)
+            raise
+        retire(older)  # rolling: the new instance answers before the live one stops
+        versions.set_state(app.session, version, state="live", instance_id=instance, application=application,
+                           run_as=run_as_id or "")
+        print(f"clearml_app: {app.name} {number} is live at {url}", flush=True)
+        return {"version": number, "version_id": version["id"], "application": application, "instance": instance,
+                "url": url, "run_as": run_as_id}
+
+
 def publish(app: App, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
             page: str | None, min_scores: dict[str, float] | None, runtime: str | ModuleType | None = None,
-            run_as: str | None = None, strategy: str = "rolling") -> dict:
+            run_as: str | None = None, strategy: str = "rolling", dashboard=None,
+            columns: list[dict] | None = None) -> dict:
+    """create() then launch(), after the checks that must pass before anything is created."""
     if strategy not in STRATEGIES:
         raise ValueError(f"strategy must be one of {', '.join(STRATEGIES)}")
     if app.deployed:
         raise PlatformError("publish runs from a development run, not from a published app")
-    rt = load_runtime(runtime)
-    module = entrypoint.__module__  # the decorated function keeps its own module name (functools.wraps)
-    if module == "__main__":
+    spec = AppSpec(app, entrypoint, files, requirements, page, runtime, dashboard, columns)
+    if entrypoint.__module__ == "__main__":
         raise PlatformError("call publish with the entrypoint imported from its module")
     if min_scores:
         # this run's scores (reported scalars reach the server asynchronously, so do not read them back)
@@ -219,54 +329,6 @@ def publish(app: App, entrypoint: Callable, files: list[str], requirements: list
     run_as_id = _service_user(app, run_as) if run_as else None
     if run_as_id:
         check_can_run(app, run_as_id, queue)  # before a version exists: a refused launch leaves nothing behind
-
-    app.set_entrypoint(entrypoint)
-    version = app.version or app.create_version()
-    number, app_id = version["number"], f"app-{app.name}"
-    versions.set_state(app.session, version, state="publishing")
-    print(f"clearml_app: publishing {app.name} {number} as app {app_id}", flush=True)
-
-    up = call(app.session, "apps", "upload_custom_app", {
-        "config": base64.b64encode(_conf(app, app_id, number, queue, requirements, rt, version["id"]).encode()).decode(),
-        "execution_files": _files(files, page, module, entrypoint.__name__, rt),
-        "update_existing": True, "make_latest": True})
-    application = (up.get("app_ids") or [app_id])[0]
-
-    older = [v for v in versions.all_versions(app) if v["state"] == "live" and v["id"] != version["id"]]
-    if run_as_id:
-        rules = grant(app, run_as_id, access_needed(app, version, application))
-        print(f"clearml_app: {len(rules)} access rules for {run_as}: what {app.name} {number} uses, nothing else", flush=True)
-
-    def retire(vs: list[dict]) -> None:
-        for v in vs:
-            old_instance = next((x.split(":", 1)[1] for x in v["tags"] if x.startswith("app-instance-id:")), "")
-            if old_instance:
-                call(app.session, "tasks", "stop", {"task": old_instance, "force": True,
-                                                    "status_reason": f"replaced by {app.name} {number}"})
-            versions.set_state(app.session, v, state="retired")
-
-    if strategy == "recreate":  # a full pool: free the live instance's capacity first (the app is down meanwhile)
-        retire(older)
-        older = []
-    launch = {"app": application, "launch_params": {"queue": queue, "version": version["id"],
-                                                    "task_name": f"{app.name} {number}"}}
-    # the instance belongs to whoever launches it: a service user when run_as is given
-    headers = {"X-ClearML-Impersonate-As": run_as_id} if run_as_id else None
-    r = app.session.send_request("apps", "launch_instance", json=launch, headers=headers)
-    if r.status_code != 200:
-        versions.set_state(app.session, version, state="failed")
-        raise PlatformError(f"apps.launch_instance: {r.json().get('meta', {}).get('result_msg') or r.status_code}")
-    instance = r.json()["data"]["instance"]
-    print(f"clearml_app: launched instance {instance}; waiting for it to answer", flush=True)
-    try:
-        url = _wait_until_up(app, instance, queue)
-    except PlatformError:
-        versions.set_state(app.session, version, state="failed", instance_id=instance)
-        raise
-
-    retire(older)  # rolling: the new instance answers before the live one stops
-    versions.set_state(app.session, version, state="live", instance_id=instance, application=application,
-                       run_as=run_as_id or "")
-    print(f"clearml_app: {app.name} {number} is live at {url}", flush=True)
-    return {"version": number, "version_id": version["id"], "application": application, "instance": instance,
-            "url": url, "run_as": run_as_id}
+    created = spec.create(queue)
+    print(f"clearml_app: publishing {app.name} {created['version']} as app {created['application']}", flush=True)
+    return spec.launch(queue, run_as=run_as, strategy=strategy, run_as_id=run_as_id)

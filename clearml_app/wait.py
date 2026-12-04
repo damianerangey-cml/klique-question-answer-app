@@ -37,3 +37,20 @@ def wait_for_routes(routes: dict[str, str], limit_s: int = 3600,
             last = now
         time.sleep(30)
     raise SystemExit("the components did not come up in time")
+
+
+def wait_for_dataset(project: str, name: str, limit_s: int = 3600) -> str:
+    """Until a finalized version of the dataset exists. Returns its id."""
+    from clearml import Dataset
+    deadline, said = time.time() + limit_s, False
+    while time.time() < deadline:
+        try:
+            ds = Dataset.get(dataset_project=project, dataset_name=name, only_completed=True)
+            print(f"dataset {name} v{ds.version} is there", flush=True)
+            return ds.id
+        except ValueError:
+            if not said:
+                print(f"waiting for the dataset {name!r} in {project!r}", flush=True)
+                said = True
+            time.sleep(30)
+    raise SystemExit(f"the dataset {name!r} did not appear in time")

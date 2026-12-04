@@ -32,20 +32,13 @@ p.add_argument("--eval-set-only", action="store_true")
 p.add_argument("--queue", default=os.environ.get("QUEUE", "cpu-4c-16gb"))
 args, _ = p.parse_known_args()
 
-ROUTES = {"qa-chat-model": "/chat/v1/models", "qa-embed-model": "/embed/v1/models",
-          "qa-vector-store": "/collections/product-docs"}
-
-
-def docs_loaded(answers) -> bool:
-    """The pipeline has put the articles in the vector store."""
-    return answers["qa-vector-store"].json().get("result", {}).get("points_count", 0) > 0
-
-
 if args.wait:
-    from clearml_app.wait import wait_for_routes
-    wait_for_routes(ROUTES, ready=docs_loaded)
+    # the shared chat model, and the articles the components pipeline versions as a dataset
+    from clearml_app.wait import wait_for_dataset, wait_for_routes
+    wait_for_routes({"qa-chat-model": "/chat/v1/models"})
+    wait_for_dataset("Question and Answer App", "Product docs")
 
-from clearml_app import prompts  # noqa: E402
+from clearml_app import prompts, templates  # noqa: E402
 from clearml_app.scorers import correctness, groundedness, retrieval_recall  # noqa: E402  - optional library
 
 
@@ -82,8 +75,16 @@ scores = app.evaluate(assistant.answer, eval_set="support-golden",
                       scorers=[correctness, groundedness, retrieval_recall], judge=assistant.llm)
 
 if args.publish:
-    result = app.publish(assistant.answer, files=[os.path.join(HERE, "assistant.py")], requirements=["requests"],
-                         queue=args.queue, run_as=os.environ.get("APP_RUN_AS") or None, page=os.path.join(HERE, "chat.html"),
-                         min_scores={"retrieval_recall": 0.5})
+    # the run's own subtasks have done their job (the evaluation): free their capacity before the instance starts its own
+    app.stop_subtasks("evaluation done")
+    result = app.publish(
+        assistant.answer, files=[os.path.join(HERE, "assistant.py")], requirements=["requests"], queue=args.queue,
+        run_as=os.environ.get("APP_RUN_AS") or None, page=os.path.join(HERE, "chat.html"),
+        min_scores={"retrieval_recall": 0.5}, strategy=os.environ.get("APP_STRATEGY", "rolling"),
+        dashboard=templates.service_health(),
+        columns=[templates.column("Correctness", "eval", "correctness"),
+                 templates.column("Retrieval recall", "eval", "retrieval_recall"),
+                 templates.column("p95 latency (ms)", "requests", "latency_p95_ms"),
+                 templates.column("Requests / min", "requests", "per_minute")])
     print(json.dumps(result, indent=2))
 app.close()

@@ -25,7 +25,7 @@ if args.wait:
     from clearml_app.wait import wait_for_routes
     wait_for_routes({"qa-chat-model": "/chat/v1/models"})
 
-from clearml_app import prompts, scorer  # noqa: E402
+from clearml_app import prompts, scorer, templates  # noqa: E402
 
 try:
     prompts.load("triage-instructions", alias="production")
@@ -60,6 +60,12 @@ for m in ["My bill is wrong again", "No internet at all since last night"]:
 app.evaluate(triage.triage, eval_set="triage-golden", scorers=[category_match, urgency_match])
 
 if args.publish:
-    print(json.dumps(app.publish(triage.triage, files=[os.path.join(HERE, "triage.py")], requirements=["requests"],
-                                 queue=args.queue, run_as=os.environ.get("APP_RUN_AS") or None, min_scores={"category_match": 0.5}), indent=2))
+    print(json.dumps(app.publish(
+        triage.triage, files=[os.path.join(HERE, "triage.py")], requirements=["requests"], queue=args.queue,
+        run_as=os.environ.get("APP_RUN_AS") or None, min_scores={"category_match": 0.5},
+        strategy=os.environ.get("APP_STRATEGY", "rolling"), dashboard=templates.service_health(),
+        columns=[templates.column("Category match", "eval", "category_match"),
+                 templates.column("Urgency match", "eval", "urgency_match"),
+                 templates.column("p95 latency (ms)", "requests", "latency_p95_ms"),
+                 templates.column("Requests / min", "requests", "per_minute")]), indent=2))
 app.close()

@@ -1,11 +1,18 @@
 """support-assistant: answers Northwind customers' questions from the support articles.
 
 The team's logic is plain Python: embed the question, find the closest articles in the vector store, check the
-service status when the question is about an outage, and ask the chat model. The ClearML lines around it register
-the app, declare the three components it calls by name (the platform finds their addresses), record the prompt, and
-trace each step.
+service status when the question is about an outage, and ask the chat model.
+
+The ClearML lines around it say what the app is made of:
+  * the chat model is shared - a model deployment other apps use too - so it is found by its route
+  * the vector store and the embedding model are the app's own: subtasks its main task starts, on the same network,
+    with no endpoint of their own, stopped when the app stops
+  * the articles come from a versioned dataset, and the system prompt from the prompt registry
 """
+import glob
+import os
 import re
+import time
 
 import requests
 
@@ -14,9 +21,16 @@ from clearml_app import App, current_span
 app = App.create(project="Question and Answer App", name="support-assistant",
                  description="Answers Northwind customers' questions from the support articles")
 
+# shared: found by its route, used by other apps too
 llm = app.service("llm", "chat-model", kind="llm", route="qa-chat-model", path="/chat")
-embedder = app.service("embedder", "embed-model", kind="embed", route="qa-embed-model", path="/embed")
-vectors = app.service("vectors", "vector-store", kind="vector", route="qa-vector-store")
+
+# private to this app
+vectors = app.subtask("vectors", image="qdrant/qdrant:v1.12.4", command="/qdrant/qdrant", working_dir="/qdrant",
+                      port=6333)
+embedder = app.subtask("embedder", image="ghcr.io/ggml-org/llama.cpp:server", port=8081,
+                       command="/app/llama-server --embedding --host 0.0.0.0 --port 8081 --alias embed -c 2048 "
+                               "-hf nomic-ai/nomic-embed-text-v1.5-GGUF:Q4_K_M")
+app.start_subtasks(queue=os.environ.get("QUEUE"))
 
 # the system prompt comes from the prompt registry: whichever version `production` points at
 SYSTEM_PROMPT = app.prompt("support-system")
@@ -26,10 +40,38 @@ COLLECTION = "product-docs"
 OUTAGES = {"north": "Planned maintenance in the North region tonight from 1 to 3 a.m.", "east": None}
 
 
+def embed(text: str) -> list[float]:
+    return requests.post(f"{embedder.url}/v1/embeddings", headers=embedder.headers, timeout=60,
+                         json={"model": "embed", "input": text}).json()["data"][0]["embedding"]
+
+
+def load_docs() -> int:
+    """Put the support articles (the newest version of the `Product docs` dataset) in this app's own vector store."""
+    folder = app.dataset("Product docs")
+    for _ in range(120):   # the embedding model answers its port before the model is loaded
+        if requests.get(f"{embedder.url}/health", timeout=10).ok:
+            break
+        time.sleep(10)
+    docs = []
+    for path in sorted(glob.glob(os.path.join(folder, "**", "*.md"), recursive=True)):
+        text = open(path).read()
+        docs.append({"title": text.splitlines()[0].lstrip("# ").strip(), "text": text})
+    vecs = [embed(f"search_document: {d['text']}") for d in docs]
+    requests.delete(f"{vectors.url}/collections/{COLLECTION}", timeout=30)
+    requests.put(f"{vectors.url}/collections/{COLLECTION}", timeout=30,
+                 json={"vectors": {"size": len(vecs[0]), "distance": "Cosine"}}).raise_for_status()
+    requests.put(f"{vectors.url}/collections/{COLLECTION}/points?wait=true", timeout=60, json={
+        "points": [{"id": i, "vector": v, "payload": d} for i, (v, d) in enumerate(zip(vecs, docs))]}).raise_for_status()
+    print(f"support-assistant: {len(docs)} articles loaded", flush=True)
+    return len(docs)
+
+
+load_docs()
+
+
 @app.trace(kind="retriever")
 def retrieve(question: str, k: int = 3) -> list[dict]:
-    vec = requests.post(f"{embedder.url}/v1/embeddings", headers=embedder.headers, timeout=60,
-                        json={"model": "embed", "input": f"search_query: {question}"}).json()["data"][0]["embedding"]
+    vec = embed(f"search_query: {question}")
     hits = requests.post(f"{vectors.url}/collections/{COLLECTION}/points/search", headers=vectors.headers, timeout=30,
                          json={"vector": vec, "limit": k, "with_payload": True}).json()["result"]
     current_span().set(hits=len(hits), top_score=round(hits[0]["score"], 3) if hits else None)

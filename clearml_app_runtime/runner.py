@@ -33,6 +33,43 @@ from fastapi.responses import HTMLResponse, JSONResponse  # noqa: E402
 
 api = FastAPI(title=app.name)
 
+# Request metrics as scalars on the instance (`requests`: latency_p50_ms, latency_p95_ms, per_minute, errors), once a
+# minute. A stand-in: the platform's plan is a proxy in the agent that reports these for any task serving HTTP; once it
+# exists the runtime stops doing this, and the dashboard and the instance table read the same metrics from there.
+import threading  # noqa: E402
+import time  # noqa: E402
+
+_window: list = []
+_window_lock = threading.Lock()
+
+
+def _report_requests():
+    logger, minute = task.get_logger(), 0
+    while True:
+        time.sleep(60)
+        with _window_lock:
+            done, _window[:] = list(_window), []
+        lat = sorted(ms for ms, _ in done)
+        pick = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))] if lat else 0.0  # noqa: E731
+        for series, value in (("latency_p50_ms", pick(0.5)), ("latency_p95_ms", pick(0.95)),
+                              ("per_minute", float(len(done))), ("errors", float(sum(1 for _, err in done if err)))):
+            logger.report_scalar(title="requests", series=series, value=value, iteration=minute)
+        minute += 1
+
+
+threading.Thread(target=_report_requests, daemon=True, name="request-metrics").start()
+
+
+@api.middleware("http")
+async def _measure(request, call_next):
+    if request.url.path != "/invoke":
+        return await call_next(request)
+    start = time.perf_counter()
+    response = await call_next(request)
+    with _window_lock:
+        _window.append(((time.perf_counter() - start) * 1000.0, response.status_code >= 400))
+    return response
+
 
 @api.get("/health")
 def health():

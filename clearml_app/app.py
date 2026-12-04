@@ -112,6 +112,8 @@ class App:
         self.uses: dict[str, dict] = {}     # "<type>:<name>" -> the reference, as the version records it
         self._version_cfg: dict = (version or {}).get("design") or {}  # the version's snapshot
         self.tools: dict[str, dict] = {}
+        self.subtasks: dict[str, "Subtask"] = {}
+        self.columns: list[dict] = list(self._version_cfg.get("columns") or [])  # the instance table's columns
         self.entrypoint: str | None = None
         self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
         self.tracer = Tracer(task, name, tracing)
@@ -151,8 +153,17 @@ class App:
         app = cls(project, name, instance, deployed=True, tracing=tracing, version=version)
         who = app.identity
         instance.update_parameters({"App/name": name, "App/project": project, "App/version": version_id,
-                                    "App/version_number": version["number"], "App/identity": who.get("name", "")})
+                                    "App/version_number": version["number"], "App/identity": who.get("name", ""),
+                                    "App/columns": json.dumps(app.columns)})
+        # the scores this version was published with, as scalars on the instance: the instance table's columns and
+        # the instance page read them like any other metric
+        scores = (version.get("design") or {}).get("scores") or {}
+        if scores:
+            log = instance.get_logger()
+            for k, v in scores.items():
+                log.report_scalar(title="eval", series=k, value=float(v), iteration=0)
         print(f"clearml_app: {name} - serving version {version['number']} ({version_id}) as {who.get('name')}", flush=True)
+        app.overview()
         return app
 
     @staticmethod
@@ -219,6 +230,64 @@ class App:
         self.use("service", c.name, id=c.route_id or c.instance_id, kind=kind, route=c.route, route_id=c.route_id,
                  instance_id=c.instance_id, app_id=c.app_id, project=None if c.route_id else c.project)
         return c
+
+    # ------------------------------------------------------------------ subtasks
+    def subtask(self, name: str, image: str, port: int, command: str = "", env: dict[str, str] | None = None,
+                working_dir: str | None = None, queue: str | None = None,
+                requirements: list[str] | None = None) -> "Subtask":
+        """Declare a service only this app uses: started by the app's main task as a subtask, on the same network, with
+        no external endpoint (see clearml_app.subtasks). `command` runs in `image` and listens on `port`.
+        `queue` defaults to the main task's own queue."""
+        from .subtasks import Subtask
+        s = Subtask(self, name, image, command, port, env, working_dir, queue, requirements)
+        self.subtasks[name] = s
+        self.use("subtask", name, image=image, port=int(port))
+        return s
+
+    def start_subtasks(self, queue: str | None = None) -> dict[str, "Subtask"]:
+        """Start every declared subtask under this app's main task (after it, on its queue unless given). Stopping or
+        aborting the main task stops them."""
+        from .subtasks import default_queue, install_cascade
+        queue = queue or default_queue(self)
+        if not queue and any(not s.queue for s in self.subtasks.values()):
+            raise PlatformError("start_subtasks: no queue (the main task was not enqueued; pass queue=...)")
+        install_cascade(self)
+        for s in self.subtasks.values():
+            s.start(queue)
+        if self.deployed:
+            self.task.update_parameters({"App/subtasks": json.dumps({n: s.task_id for n, s in self.subtasks.items()})})
+        return self.subtasks
+
+    def stop_subtasks(self, reason: str = "") -> list[str]:
+        """Stop this main task's subtasks now (they also stop when it ends)."""
+        from .subtasks import stop_all
+        out = stop_all(self, reason or f"stopped by {self.name}")
+        for s in self.subtasks.values():
+            s.task_id, s._address = None, None
+        return out
+
+    # ------------------------------------------------------------------ data
+    def dataset(self, name: str, project: str | None = None, version: str | None = None) -> str:
+        """A ClearML Dataset the app reads (by name, newest version unless given), as a local folder. Recorded as a
+        reference; a published version reads the dataset version it recorded."""
+        from clearml import Dataset
+        pinned = self._recorded("dataset", name) if self.deployed else None
+        ds = Dataset.get(dataset_id=pinned["id"]) if pinned and pinned.get("id") else \
+            Dataset.get(dataset_project=project or self.project, dataset_name=name, dataset_version=version)
+        self.use("dataset", name, version=ds.version, id=ds.id)
+        return ds.get_local_copy()
+
+    # ------------------------------------------------------------------ the instance page
+    def overview(self) -> None:
+        """Deployed: what the instance page shows at the top - the version, who it runs as, its subtasks and the
+        services it calls. Written to the instance's `App/overview` (the dashboard template reads it)."""
+        if not self.deployed:
+            return
+        from .templates import overview_html
+        try:
+            self.task.update_parameters({"App/overview": overview_html(self)})
+        except Exception as e:  # noqa: BLE001 - the page is a convenience; serving goes on
+            print(f"clearml_app: could not update the overview: {e}", flush=True)
 
     def external(self, key: str, url: str, kind: str = "external") -> Component:
         """An API outside the platform that the app calls (shown on the app's page; nothing is looked up)."""
@@ -302,7 +371,8 @@ class App:
     def config(self) -> dict:
         """What this run recorded: the snapshot a version keeps."""
         return {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
-                "inputs": getattr(self, "entrypoint_inputs", None), "uses": list(self.uses.values()), "tools": self.tools}
+                "inputs": getattr(self, "entrypoint_inputs", None), "uses": list(self.uses.values()), "tools": self.tools,
+                "subtasks": [s.spec() for s in self.subtasks.values()], "columns": self.columns}
 
     def _save_config(self) -> None:
         if self.deployed:
@@ -340,16 +410,21 @@ class App:
 
     def publish(self, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
                 page: str | None = None, min_scores: dict[str, float] | None = None, runtime=None,
-                run_as: str | None = None, strategy: str = "rolling") -> dict:
+                run_as: str | None = None, strategy: str = "rolling", dashboard=None,
+                columns: list[dict] | None = None) -> dict:
         """Deploy a version of this app: this run's version (created now if there is none) is uploaded as the
         app's next catalogue version and started; the live one is replaced once it answers.
 
         `runtime` - what serves it (default `clearml_app_runtime`; any module meeting the runtime contract).
         `run_as`  - a service user (name or id) the instance runs as, instead of the caller.
         `strategy` - `rolling` (default: the new instance answers before the live one stops; needs room for both)
-                     or `recreate` (the live one stops first: for a pool with no room to spare)."""
+                     or `recreate` (the live one stops first: for a pool with no room to spare).
+        `dashboard` - the instance page (a clearml_app.templates template; default `service_health()`).
+        `columns` - the instance table's columns (`templates.column(title, metric, variant)`).
+        Same as `AppSpec(...).create()` then `.launch(queue)`."""
         from .publish import publish
-        return publish(self, entrypoint, files, requirements, queue, page, min_scores, runtime, run_as, strategy)
+        return publish(self, entrypoint, files, requirements, queue, page, min_scores, runtime, run_as, strategy,
+                       dashboard, columns)
 
     def close(self) -> None:
         self.tracer.close()

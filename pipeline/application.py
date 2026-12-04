@@ -3,12 +3,12 @@
 Three service steps and two job steps. The service steps leave their services running (see service_step.py); the job
 steps run and finish, as pipeline steps always have:
 
-    vector-store, embed-model, chat-model   (services: public images run by their catalogue apps)
-    ingest-docs ─────> load-docs            (job: versions the docs, then loads them into the vector store)
-    (load-docs also waits for embed-model and vector-store)
+    chat-model    (a service: the llama.cpp catalogue app, shared by every app that calls it, found by its route)
+    ingest-docs   (a job: versions the support articles as the dataset `Product docs`)
 
-The app itself is not a service step. It is the code in assistant/, registered, evaluated and published as a ClearML
-App (see assistant/README.md); it declares these three components by name and the platform resolves their addresses.
+The apps are not steps. support-assistant (assistant/) starts its own vector store and embedding model as subtasks of
+its main task - internal, no route, stopped with it - and loads the articles from the dataset into them; ticket-triage
+(triage/) only calls the chat model.
 
 Running the pipeline applies it: a service whose description has not changed keeps running untouched, a changed one is
 replaced once its new instance answers, and a service whose state is set to `stopped` is stopped.
@@ -25,7 +25,7 @@ import os
 
 from clearml import PipelineController, Task
 
-from ingest_pipeline import embed_docs, ingest_docs
+from ingest_pipeline import ingest_docs
 from service_step import service
 
 PIPELINE = "Question and Answer App"
@@ -33,19 +33,6 @@ PROJECT = os.environ.get("PROJECT", "Question and Answer App")
 QUEUE = os.environ.get("QUEUE", "1XCPU")
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs")
 CHAT_MODEL = "ggml-org/gemma-3-1b-it-GGUF/gemma-3-1b-it-Q4_K_M.gguf"
-EMBED_MODEL = "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf"
-
-
-def load_docs(dataset_id: str, embed_url: str, vector_url: str, routes: str) -> int:
-    """Loads the versioned docs into the vector store, with a router token for exactly the routes it calls."""
-    import os
-    from clearml import Task
-    session = Task.current_task().session
-    found = session.send_request("routers", "get_routes", json={}).json()["data"]["routes"]
-    ids = [r["id"] for r in found if r["name"] in routes.split(",")]
-    os.environ["ROUTE_TOKEN"] = session.send_request("auth", "generate_endpoint_router_token", json={
-        "label": "load-docs", "expiration_sec": 3600, "endpoints": ids}).json()["data"]["token"]
-    return embed_docs(dataset_id, embed_url, vector_url)
 
 
 def llama(name: str, model: str, alias: str, embedding: bool = False) -> str:
@@ -67,19 +54,6 @@ def llama(name: str, model: str, alias: str, embedding: bool = False) -> str:
     })
 
 
-def container(name: str, image: str, port: int, command: str = "", working_dir: str = "") -> str:
-    """Launch settings of the Containerized Application Launcher."""
-    return json.dumps({
-        "session_name": name, "project": PROJECT, "container": image, "command_line": command,
-        "working_dir": working_dir, "queue_name": QUEUE, "router_type": "http", "router_internal_port": port,
-        "max_idle_time_hour": "None", "storage_session": None, "environment_vars_list": [], "config_files": [],
-        "run_as_root": True, "disable_clearml_venv": True, "continuous_console_logging": True,
-        "monitor_endpoint": True, "setup_shell_script": None, "container_args": None, "session_tags": None,
-        "continue_session": "", "storage_ref_session_id": "", "network_threshold": 0.01, "cpu_threshold": 10.0,
-        "gpu_threshold": 10.0,
-    })
-
-
 def address(step: str) -> str:
     return "${" + step + ".parameters.Service/address}"
 
@@ -89,7 +63,7 @@ if __name__ == "__main__":
     pipe = PipelineController(name=PIPELINE, project=PROJECT, version="1.0.0", add_pipeline_tags=False)
     pipe.add_parameter("chat_model", CHAT_MODEL, "the chat model")
     pipe.add_parameter("docs_json", json.dumps(docs), "the product docs, from docs/ in the repository")
-    for s in ("vector_store", "embed_model", "chat_model"):
+    for s in ("chat_model",):
         pipe.add_parameter(f"{s}_state", "running", f"{s.replace('_', '-')}: running or stopped")
 
     def service_step(step: str, parents: list[str] | None = None, **kwargs) -> None:
@@ -100,18 +74,9 @@ if __name__ == "__main__":
                                  state="${pipeline." + step + "_state}", **kwargs),
             function_return=["address"])
 
-    service_step("vector_store", app="containerlaunch", health="/healthz",
-                 launch=container("vector-store", "qdrant/qdrant:v1.12.4", 6333, "/qdrant/qdrant", "/qdrant"))
-    service_step("embed_model", app="llama-cpp-model-deployment", health="/embed/v1/models",
-                 launch=llama("embed-model", EMBED_MODEL, "embed", embedding=True))
     service_step("chat_model", app="llama-cpp-model-deployment", health="/chat/v1/models",
                  launch=llama("chat-model", "${pipeline.chat_model}", "chat"))
 
     pipe.add_function_step(name="ingest_docs", function=ingest_docs, function_kwargs=dict(docs_json="${pipeline.docs_json}"),
                            function_return=["dataset_id"], cache_executed_step=False)
-    pipe.add_function_step(name="load_docs", function=load_docs, helper_functions=[embed_docs],
-                           parents=["ingest_docs", "embed_model", "vector_store"], cache_executed_step=False,
-                           function_kwargs=dict(dataset_id="${ingest_docs.dataset_id}", embed_url=address("embed_model") + "/embed",
-                                                vector_url=address("vector_store"), routes="qa-embed-model,qa-vector-store"),
-                           function_return=["points"])
     pipe.start_locally(run_pipeline_steps_locally=True)
