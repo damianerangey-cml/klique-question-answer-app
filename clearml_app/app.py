@@ -112,6 +112,7 @@ class App:
         self.uses: dict[str, dict] = {}     # "<type>:<name>" -> the reference, as the version records it
         self._version_cfg: dict = (version or {}).get("design") or {}  # the version's snapshot
         self.tools: dict[str, dict] = {}
+        self.steps: dict[str, str] = {}     # traced function -> its kind: what a request's spans can be
         self.subtasks: dict[str, "Subtask"] = {}
         self.columns: list[dict] = list(self._version_cfg.get("columns") or [])  # the instance table's columns
         self.entrypoint: str | None = None
@@ -363,6 +364,7 @@ class App:
     def trace(self, fn: Callable | None = None, *, kind: str = "chain", name: str | None = None):
         """Decorator: record each call of this function as a span (retriever, llm, tool, embed, chain...)."""
         def deco(f: Callable) -> Callable:
+            self.steps[name or f.__name__] = kind
             return self.tracer.wrap(f, name, kind)
         return deco(fn) if fn else deco
 
@@ -370,6 +372,7 @@ class App:
         """Decorator for a tool: traced as kind `tool` and listed on the version."""
         def deco(f: Callable) -> Callable:
             self.tools[name or f.__name__] = {"doc": (f.__doc__ or "").strip().split("\n")[0]}
+            self.steps[name or f.__name__] = "tool"
             self._save_config()
             return self.tracer.wrap(f, name, "tool")
         return deco(fn) if fn else deco

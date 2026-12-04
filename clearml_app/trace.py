@@ -290,7 +290,7 @@ class Tracer:
         tokens_in = sum(int(r["attributes"].get(TOKENS_IN) or 0) for r in records)
         tokens_out = sum(int(r["attributes"].get(TOKENS_OUT) or 0) for r in records)
         trace = {
-            "trace_id": top["trace_id"], "app": self.app_name, "start": top["start"],
+            "trace_id": top["trace_id"], "root": top["span_id"], "app": self.app_name, "start": top["start"],
             "duration_ms": top["duration_ms"], "status": "error" if any(r["status"] != "ok" for r in records) else "ok",
             "tags": list((root.attributes or {}).get(TAGS) or []), "tokens_in": tokens_in, "tokens_out": tokens_out,
             "input": top["inputs"], "output": self._output(top, records), "feedback": None, "spans": records,
