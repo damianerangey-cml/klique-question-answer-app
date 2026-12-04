@@ -117,7 +117,9 @@ class _Collector(SpanProcessor):
         self.lock = threading.Lock()
 
     def on_start(self, span, parent_context=None) -> None:
-        if span.parent is None and _tags.get():
+        # the request's tags go on the first span that starts inside them: the root, or the app's request span
+        # under another instrumentation's server span
+        if _tags.get() and (span.parent is None or (span.attributes or {}).get(KIND) == "request"):
             span.set_attribute(TAGS, list(_tags.get()))
 
     def on_end(self, span: ReadableSpan) -> None:
@@ -206,7 +208,21 @@ class Tracer:
             _tags.reset(token)
 
     def _keep(self, spans: list[ReadableSpan]) -> None:
-        root = next((s for s in spans if s.parent is None or s.parent.is_remote), spans[-1])
+        # Another instrumentation may wrap the app's work (a web framework's server span, e.g. `POST /invoke`): the
+        # trace is kept only when it holds the app's own spans, and its tags, input and output come from the app's
+        # outermost span - the runner's or evaluate's `request` span, else the outermost decorated call.
+        own = [s for s in spans if (s.attributes or {}).get(APP) == self.app_name]
+        if not own:
+            return  # health checks, page loads, other routes: not requests to the app
+        by_id = {s.context.span_id: s for s in spans}
+
+        def depth(s: ReadableSpan) -> int:
+            d = 0
+            while s.parent is not None and s.parent.span_id in by_id:
+                s, d = by_id[s.parent.span_id], d + 1
+            return d
+
+        root = min(own, key=lambda s: ((s.attributes or {}).get(KIND) != "request", depth(s)))
         records = sorted((_record(s) for s in spans), key=lambda r: r["start"])
         top = next(r for r in records if r["span_id"] == format(root.context.span_id, "016x"))
         tokens_in = sum(int(r["attributes"].get(TOKENS_IN) or 0) for r in records)
