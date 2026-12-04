@@ -17,7 +17,13 @@ sys.path.insert(0, HERE)
 p = argparse.ArgumentParser()
 p.add_argument("--publish", action="store_true", default=os.environ.get("APP_PUBLISH") == "1")
 p.add_argument("--queue", default=os.environ.get("QUEUE", "cpu-4c-16gb"))
+p.add_argument("--wait", action="store_true", default=os.environ.get("APP_WAIT") == "1",
+               help="wait until the chat model answers (when started alongside it)")
 args, _ = p.parse_known_args()
+
+if args.wait:
+    from clearml_app.wait import wait_for_routes
+    wait_for_routes({"qa-chat-model": "/chat/v1/models"})
 
 from clearml_app import prompts, scorer  # noqa: E402
 

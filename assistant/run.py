@@ -36,43 +36,14 @@ ROUTES = {"qa-chat-model": "/chat/v1/models", "qa-embed-model": "/embed/v1/model
           "qa-vector-store": "/collections/product-docs"}
 
 
-def wait_for_components(limit_s: int = 3600) -> None:
-    """Until each component's route answers and the articles are in the vector store (the pipeline loads them)."""
-    import time
-    import requests
-    from clearml.backend_api import Session
-    session = Session()
-    call = lambda svc, act, body: session.send_request(svc, act, json=body).json().get("data") or {}  # noqa: E731
-    deadline, last = time.time() + limit_s, ""
-    while time.time() < deadline:
-        routes = {r["name"]: r for r in call("routers", "get_routes", {}).get("routes") or [] if r["name"] in ROUTES}
-        urls = {n: ((r.get("urls") or [""])[0]).rstrip("/") for n, r in routes.items()}
-        if len(routes) == len(ROUTES) and all(urls.values()):
-            token = call("auth", "generate_endpoint_router_token", {
-                "label": "support-assistant: wait for components", "expiration_sec": 3600,
-                "endpoints": [r["id"] for r in routes.values()]}).get("token")
-            headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-            try:
-                answers = {n: requests.get(urls[n] + path, headers=headers, timeout=20) for n, path in ROUTES.items()}
-                points = answers["qa-vector-store"].json().get("result", {}).get("points_count", 0) \
-                    if answers["qa-vector-store"].ok else 0
-                if all(r.ok for r in answers.values()) and points:
-                    print(f"components answer; {points} articles in the vector store", flush=True)
-                    return
-                now = ", ".join(f"{n} {r.status_code}" for n, r in answers.items()) + f", {points} articles"
-            except requests.RequestException as e:
-                now = f"not answering yet ({type(e).__name__})"
-        else:
-            now = f"routes with an address: {sorted(n for n, u in urls.items() if u)}"
-        if now != last:
-            print(f"waiting for the components: {now}", flush=True)
-            last = now
-        time.sleep(30)
-    raise SystemExit("the components did not come up within the hour")
+def docs_loaded(answers) -> bool:
+    """The pipeline has put the articles in the vector store."""
+    return answers["qa-vector-store"].json().get("result", {}).get("points_count", 0) > 0
 
 
 if args.wait:
-    wait_for_components()
+    from clearml_app.wait import wait_for_routes
+    wait_for_routes(ROUTES, ready=docs_loaded)
 
 from clearml_app import prompts  # noqa: E402
 
