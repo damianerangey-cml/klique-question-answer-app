@@ -82,7 +82,7 @@ class Subtask:
         params = {"command": self.command, "port": str(self.port), "working_dir": self.working_dir or "",
                   "env": json.dumps(self.env), "main_task": parent.id}
         created = call(self.app.session, "tasks", "create", {
-            "name": f"{self.app.name} / {self.name}", "project": parent.project, "type": "service",
+            "name": f"{owner_label(self.app)} / {self.name}", "project": parent.project, "type": "service",
             "system_tags": [SUBTASK_TAG, f"app-subtask-of:{parent.id}"],
             "comment": f"Subtask {self.name!r} of {self.app.name} (main task {parent.id}). "
                        "Internal: no external endpoint. Stops when its main task stops.",
@@ -140,6 +140,14 @@ class Subtask:
 
     def __repr__(self) -> str:
         return f"<subtask {self.name} {self._address or self.task_id or '(not started)'}>"
+
+
+def owner_label(app: "App") -> str:
+    """Whose subtask this is, as the task list shows it: the instance's version (`support-assistant 1.0.4`), or the
+    run and its task id (`support-assistant run 097b873f`) while developing - so two runs' subtasks never look alike."""
+    if app.deployed and app.version_number:
+        return f"{app.name} {app.version_number}"
+    return f"{app.name} run {app.task.id[:8]}"
 
 
 def default_queue(app: "App") -> str | None:

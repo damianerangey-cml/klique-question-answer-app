@@ -52,6 +52,7 @@ def test_a_subtask_runs_under_the_main_task_with_no_endpoint():
     app.start_subtasks(queue="cpu")
     t = platform.tasks[v.task_id]
     assert t["project"] == "proj-1" and t["status"] == "queued"
+    assert t["name"] == f"{app.name} run {app.task.id[:8]} / vectors"       # whose it is, in the task list
     # linked to its main task explicitly, not as `parent`: the apiserver reads an app instance's status from any
     # running child, so a child subtask would hide the app's own status and endpoint
     assert "parent" not in t and "app-subtask-of:run-1" in t["system_tags"]
@@ -219,3 +220,11 @@ def test_a_subtask_can_be_your_own_python_service(tmp_path):
 def test_a_subtask_needs_a_command_or_a_script():
     with pytest.raises(ValueError):
         make_app(Platform()).subtask("x", port=1)
+
+
+def test_an_instance_names_its_subtasks_after_its_version():
+    platform = Platform()
+    app, v = app_with_vectors(platform)
+    app.deployed, app.version = True, {"number": "1.0.4", "id": "ver-4"}
+    app.start_subtasks(queue="cpu")
+    assert platform.tasks[v.task_id]["name"] == f"{app.name} 1.0.4 / vectors"
