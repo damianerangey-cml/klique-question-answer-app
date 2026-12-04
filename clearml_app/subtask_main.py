@@ -60,7 +60,7 @@ def answers() -> bool:
 
 published = False
 session = task.session
-parent = task.parent
+parent = params.get("main_task") or task.parent   # the app's main task: this subtask stops with it
 while True:
     code = proc.poll()
     if code is not None:

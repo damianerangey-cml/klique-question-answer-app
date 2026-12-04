@@ -1,7 +1,7 @@
 """Subtasks: the services an app needs that nobody else should reach.
 
 An app's main task (a run while developing, the running instance once published) starts its subtasks as tasks of its
-own, each with the main task as `parent`. A subtask is not an app: it has no external endpoint and no router route.
+own, each linked to the main task (`Subtask/main_task`, system tag `app-subtask-of:<main task id>`). A subtask is not an app: it has no external endpoint and no router route.
 It runs on the same cluster network as the main task, publishes its private address on its own task, and the main
 task reads it from there. Nothing authenticates between them; the network keeps everyone else out.
 
@@ -12,6 +12,11 @@ task reads it from there. Nothing authenticates between them; the network keeps 
 Lifetime: a subtask lives and dies with its main task. Stopping or aborting the main task stops every subtask (an
 abort callback, and an exit hook for a run that simply ends); a subtask also stops itself when its parent is no
 longer running, so nothing is left behind if the main task is killed outright.
+
+Why not `parent`: today's apiserver treats any running child of an app instance as the instance's workload and reads
+the instance's status and endpoint from it (bll/apps/instance_monitor.py, _get_monitored_task), so an instance with a
+subtask as child never shows as active. Until the monitor can tell a subtask from a workload (as it does for replicas),
+the link is explicit.
 
 What runs inside a subtask is `subtask_main.py` (shipped as the subtask's script): it starts the command, waits until
 the port answers, writes the address to the task's runtime properties, and watches the parent.
@@ -75,10 +80,10 @@ class Subtask:
                     shipped[os.path.basename(path)] = base64.b64encode(f.read()).decode()
             shim = f"_SUBTASK_FILES = {json.dumps(shipped)}\n" + shim
         params = {"command": self.command, "port": str(self.port), "working_dir": self.working_dir or "",
-                  "env": json.dumps(self.env)}
+                  "env": json.dumps(self.env), "main_task": parent.id}
         created = call(self.app.session, "tasks", "create", {
             "name": f"{self.app.name} / {self.name}", "project": parent.project, "type": "service",
-            "parent": parent.id, "system_tags": [SUBTASK_TAG, f"app-subtask-of:{parent.id}"],
+            "system_tags": [SUBTASK_TAG, f"app-subtask-of:{parent.id}"],
             "comment": f"Subtask {self.name!r} of {self.app.name} (main task {parent.id}). "
                        "Internal: no external endpoint. Stops when its main task stops.",
             "script": {"diff": shim, "entry_point": "subtask_main.py", "working_dir": ".", "binary": "python3",

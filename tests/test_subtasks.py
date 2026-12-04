@@ -51,7 +51,11 @@ def test_a_subtask_runs_under_the_main_task_with_no_endpoint():
     app, v = app_with_vectors(platform)
     app.start_subtasks(queue="cpu")
     t = platform.tasks[v.task_id]
-    assert t["parent"] == "run-1" and t["project"] == "proj-1" and t["status"] == "queued"
+    assert t["project"] == "proj-1" and t["status"] == "queued"
+    # linked to its main task explicitly, not as `parent`: the apiserver reads an app instance's status from any
+    # running child, so a child subtask would hide the app's own status and endpoint
+    assert "parent" not in t and "app-subtask-of:run-1" in t["system_tags"]
+    assert t["hyperparams"]["Subtask"]["main_task"]["value"] == "run-1"
     assert t["container"]["image"] == "qdrant/qdrant:v1.12.4"
     assert t["script"]["entry_point"] == "subtask_main.py" and "subtask_address" in t["script"]["diff"]
     assert {k: p["value"] for k, p in t["hyperparams"]["Subtask"].items()}["command"] == "/qdrant/qdrant"
