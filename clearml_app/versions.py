@@ -103,6 +103,17 @@ def load(session, version_id: str) -> dict:
     return {"kind": "task", "id": t["id"], "number": _tag(t.get("system_tags"), "app-number"), "design": cfg, "run": t["id"]}
 
 
+def previous(app, number: str) -> dict | None:
+    """The version before `number` (the highest lower number) as {number, scores}, for comparing quality at publish.
+    None when there is none or it recorded no scores."""
+    lower = [v for v in all_versions(app) if v["number"] and _number_key(v["number"]) < _number_key(number)]
+    if not lower:
+        return None
+    v = lower[0]
+    scores = (load(app.session, v["id"]).get("design") or {}).get("scores") or {}
+    return {"number": v["number"], "scores": scores} if scores else None
+
+
 def set_state(session, version: dict, **values: Any) -> None:
     """Move a version's state (and its deployment tags). Only tags change; the snapshot is never touched."""
     from .app import call

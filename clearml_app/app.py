@@ -113,6 +113,7 @@ class App:
         self._version_cfg: dict = (version or {}).get("design") or {}  # the version's snapshot
         self.tools: dict[str, dict] = {}
         self.steps: dict[str, str] = {}     # traced function -> its kind: what a request's spans can be
+        self.previous_version: dict | None = None  # deployed: the version before this one, {number, scores}
         self.subtasks: dict[str, "Subtask"] = {}
         self.columns: list[dict] = list(self._version_cfg.get("columns") or [])  # the instance table's columns
         self.entrypoint: str | None = None
@@ -164,6 +165,10 @@ class App:
             for k, v in scores.items():
                 log.report_scalar(title="eval", series=k, value=float(v), iteration=0)
         print(f"clearml_app: {name} - serving version {version['number']} ({version_id}) as {who.get('name')}", flush=True)
+        try:
+            app.previous_version = versions.previous(app, version["number"])
+        except Exception as e:  # noqa: BLE001 - the comparison is a convenience; serving goes on
+            print(f"clearml_app: could not read the previous version: {e}", flush=True)
         app.overview()
         return app
 
@@ -288,6 +293,20 @@ class App:
         return ds.get_local_copy()
 
     # ------------------------------------------------------------------ the instance page
+    def statuses(self) -> dict[str, str]:
+        """The platform's status of each task this app depends on (its subtasks, the instances behind its services),
+        by task id. Empty when it cannot be read."""
+        ids = [s.task_id for s in self.subtasks.values() if s.task_id]
+        ids += [c.instance_id for c in self.components.values() if c.instance_id]
+        if not ids:
+            return {}
+        try:
+            rows = call(self.session, "tasks", "get_all_ex", {"id": ids, "search_hidden": True,
+                                                              "only_fields": ["id", "status"]}).get("tasks") or []
+        except PlatformError:
+            return {}
+        return {r["id"]: r.get("status") or "" for r in rows}
+
     def overview(self) -> None:
         """Deployed: what the instance page shows at the top - the version, who it runs as, its subtasks and the
         services it calls. Written to the instance's `App/overview` (the dashboard template reads it)."""
@@ -295,7 +314,7 @@ class App:
             return
         from .templates import overview_html
         try:
-            self.task.update_parameters({"App/overview": overview_html(self)})
+            self.task.update_parameters({"App/overview": overview_html(self, self.statuses())})
         except Exception as e:  # noqa: BLE001 - the page is a convenience; serving goes on
             print(f"clearml_app: could not update the overview: {e}", flush=True)
 

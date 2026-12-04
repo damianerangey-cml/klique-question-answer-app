@@ -30,16 +30,16 @@ app = next(v for v in vars(module).values() if type(v).__name__ == "App")
 app.overview()  # now that the module has declared what it uses (services, prompts, data)
 
 
-def _write_steps():
-    """`App/steps`: where a request's time goes, from the traces this instance recorded (templates.steps_html)."""
-    from clearml_app.templates import steps_html
+def _write_page():
+    """The values the instance page reads (templates.page): details with statuses, live summary, steps, requests."""
+    from clearml_app.templates import page
     try:
-        task.update_parameters({"App/steps": steps_html(app.tracer.traces(), app.tracer.mode)})
+        task.update_parameters(page(app))
     except Exception as e:  # noqa: BLE001 - the page is a convenience; serving goes on
-        print(f"clearml_app: could not update the steps: {e}", flush=True)
+        print(f"clearml_app: could not update the instance page: {e}", flush=True)
 
 
-_write_steps()
+_write_page()
 
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import HTMLResponse, JSONResponse  # noqa: E402
@@ -54,7 +54,6 @@ import time  # noqa: E402
 
 _window: list = []
 _window_lock = threading.Lock()
-_rated = threading.Event()   # feedback arrived: the steps' rated count changed
 
 
 def _report_requests():
@@ -63,9 +62,7 @@ def _report_requests():
         time.sleep(60)
         with _window_lock:
             done, _window[:] = list(_window), []
-        if done or _rated.is_set():
-            _rated.clear()
-            _write_steps()   # new traces, or new ratings on them
+        _write_page()   # each minute: statuses change even when no requests come
         lat = sorted(ms for ms, _ in done)
         pick = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))]  # noqa: E731
         values = [("per_minute", float(len(done))), ("errors", float(sum(1 for _, err in done if err)))]
@@ -114,8 +111,6 @@ async def invoke(request: Request):  # noqa: C901
 async def feedback(request: Request):
     body = await request.json()
     ok = app.tracer.feedback(body.get("trace_id", ""), int(body.get("score", 0)), body.get("comment"))
-    if ok:
-        _rated.set()
     return JSONResponse({"ok": ok}, 200 if ok else 404)
 
 

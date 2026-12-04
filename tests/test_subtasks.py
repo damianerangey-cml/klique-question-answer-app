@@ -159,12 +159,8 @@ def test_the_instance_page_and_columns_come_from_the_spec():
     lines = json.loads(conf[conf.index("dashboard { lines: ") + len("dashboard { lines: "):conf.rindex("}")].strip())
     kinds = [c["type"] for line in lines for c in line["contents"]]
     assert kinds[0] == "html" and "${hyperparams.App.overview.value}" in lines[0]["contents"][0]["text"]
-    assert [c["variant"] for line in lines for c in line["contents"] if c["type"] == "scalar"] == \
-        ["latency_p95_ms", "recall"]
-    app.columns = [templates.column(str(i), "m", str(i)) for i in range(4)]
-    four = templates.service_health()(app)
-    assert [len(line["contents"]) for line in four if line["contents"][0]["type"] == "scalar"] == [4]  # one strip
-    assert [len(line["contents"]) for line in four if line["contents"][0]["type"] == "scalar-histogram"] == [2]
+    assert not any(c["type"] == "scalar" for line in lines for c in line["contents"])   # columns go to the table
+    assert [len(line["contents"]) for line in lines if line["contents"][0]["type"] == "scalar-histogram"] == [2]
     # the details line: first, untitled, no set height
     assert "style" not in lines[0]                 # the details fit their content
     assert "log" in kinds

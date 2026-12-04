@@ -1,15 +1,20 @@
 """Instance-page templates: the dashboard an app's instance shows, built by the SDK, never copied by hand.
 
 The platform already renders an app's dashboard from its manifest (`dashboard.lines`: html, scalar, scalar graphs, log).
-A template returns those lines; `AppSpec(dashboard=...)` writes them into the manifest at create time. Two html
-panels read values the running instance keeps current, so the page shows the live app without the manifest changing:
-`App/overview` (its version, identity, pinned references, subtasks and services) and `App/steps` (where a request's
-time goes, aggregated from the instance's own recorded traces).
+A template returns those lines; `AppSpec(dashboard=...)` writes them into the manifest at create time. The html panels
+read values the running instance keeps current (`page()`, written each minute by the runtime), so the page shows the
+live app without the manifest changing:
 
-    templates.service_health()                       # overview, the columns as tiles, steps, request graphs, log
-    templates.service_health(graphs=[("requests", ["latency_p50_ms", "latency_p95_ms"])])
+  App/overview   the app's details: version, identity, code, pinned references, and its subtasks and services with
+                 their platform status
+  App/summary    live numbers from the instance's own traces, and its version's eval scores against the version before
+  App/steps      where a request's time goes, from the recorded span tree
+  App/requests   the latest requests
 
-A template is a plain function returning a list of line dicts: write your own the same way.
+    templates.service_health()                       # details, summary, steps and requests, request graphs, log
+
+The html uses the page's own colour variables (with fallbacks), so it reads as part of the page. A template is a plain
+function returning a list of line dicts: write your own the same way.
 """
 from __future__ import annotations
 
@@ -28,32 +33,25 @@ def column(title: str, metric: str, variant: str) -> dict:
     return {"title": title, "metric": metric, "variant": variant}
 
 
+def _html(key: str, title: str = "") -> dict:
+    return {"type": "html", "title": title, "text": "${hyperparams.App.%s.value}" % key}
+
+
 def _overview(app) -> dict:
     """The app's details: an untitled html line, first in the template, with no height of its own (the page fits it to
     its content and shows it under the instance header)."""
-    return {"contents": [{"type": "html", "title": "", "text": "${hyperparams.App.overview.value}"}]}
-
-
-def _steps(app) -> dict:
-    """Where a request's time goes, from the instance's own traces (`App/steps`, kept by the runtime); fits its
-    content."""
-    return {"contents": [{"type": "html", "title": "Where a request's time goes",
-                          "text": "${hyperparams.App.steps.value}"}]}
+    return {"contents": [_html("overview")]}
 
 
 def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True, steps: bool = True) -> callable:
-    """The overview, the columns as one strip of small stat tiles, where a request's time goes (`steps`), the graphs
-    side by side, and the log.
+    """The details; live numbers next to quality against the previous version; where a request's time goes next to the
+    latest requests (`steps`); the graphs side by side; and the log. The app's columns go to the instances table.
 
     `graphs`: (title, metric, [variants]) - or (metric, [variants]) - per graph; up to three share a line."""
     def lines(app: "App") -> list[dict]:
-        columns = list(app.columns or [])
-        out = [_overview(app)]
-        if columns:
-            out.append({"contents": [{"type": "scalar", "title": c["title"], "metric": c["metric"],
-                                      "variant": c["variant"]} for c in columns[:8]]})
+        out = [_overview(app), {"contents": [_html("summary")]}]
         if steps:
-            out.append(_steps(app))
+            out.append({"contents": [_html("steps", "Where a request's time goes"), _html("requests", "Recent requests")]})
         charts = []
         for g in graphs:
             title, metric, variants = g if len(g) == 3 else (f"{g[0]}: {', '.join(g[1])}", g[0], g[1])
@@ -82,33 +80,162 @@ def _ref_label(ref: str) -> str:
     return name or ref
 
 
-def overview_html(app: "App") -> str:
-    """The running instance's own summary, kept in `App/overview`: a heading (version, identity, the prompts, data
-    and models the version pins), then a sentence per subtask and per service. Plain HTML, no scripts."""
-    e = html.escape
+# the page's own colours, with fallbacks for anywhere else the html is shown
+BORDER = "var(--color-outline-variant,#d6d6dc)"
+MUTED = "var(--color-on-surface-variant,#5f6368)"
+SOFT = "var(--color-surface-container-low,#f4f4f7)"
+STATUS_COLOURS = {"in_progress": "#1D9E75", "queued": "#BA7517", "created": "#BA7517"}   # anything else: stopped
+STOPPED_COLOUR = "#E24B4A"
+UNKNOWN_COLOUR = "#B4B2A9"
+STATUS_WORDS = {"in_progress": "running", "queued": "queued", "created": "starting"}
+
+
+def _dot(status: str | None) -> str:
+    colour = UNKNOWN_COLOUR if not status else STATUS_COLOURS.get(status, STOPPED_COLOUR)
+    word = STATUS_WORDS.get(status or "", status or "status unknown")
+    return (f'<span title="{html.escape(word)}" style="display:inline-block;width:8px;height:8px;border-radius:50%;'
+            f'background:{colour};margin-right:7px;vertical-align:1px"></span>')
+
+
+def _chip(text: str) -> str:
+    return (f'<span style="font-size:12px;border:1px solid {BORDER};border-radius:6px;padding:2px 8px;'
+            f'color:{MUTED};white-space:nowrap">{text}</span>')
+
+
+def overview_html(app: "App", statuses: dict[str, str] | None = None) -> str:
+    """`App/overview`: the app's details. A heading (version, identity, the code it was built from) with the prompts,
+    data and models the version pins as chips; then a card per subtask and per service, with its platform status
+    (`statuses`, by task id), what it runs and where. Plain HTML, no scripts."""
+    e, statuses = html.escape, statuses or {}
     who = app.identity.get("name") or "?"
-    pinned = [f"{u['type']} {e(u['name'])}" + (f" v{e(str(u['version']))}" if u.get("version") else "")
-              for u in app.uses.values() if u["type"] in ("prompt", "dataset", "model")]
-    muted = "opacity:.7"
-    head = (f'<span style="font-weight:600">{e(app.name)} {e(app.version_number or "")}</span>'
-            f'<span style="{muted}"> &middot; runs as {e(who)}'
-            + "".join(f" &middot; {p}" for p in pinned) + "</span>")
-    lines = []
+    code = ((getattr(app, "_version_cfg", None) or {}).get("code") or {}).get("commit") or ""
+    meta = [f"runs as {e(who)}"] + ([f"code {e(code[:7])}"] if code else [])
+    chips = []
+    for u in app.uses.values():
+        if u["type"] in ("prompt", "dataset", "model"):
+            label = f"{u['type']} {e(u['name'])}" + (f" v{e(str(u['version']))}" if u.get("version") else "")
+            if u.get("role"):
+                label += f" &middot; {e(str(u['role']))}"
+            chips.append(_chip(label))
+    head = (f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+            f'<span style="font-weight:600;font-size:15px">{e(app.name)} {e(app.version_number or "")}</span>'
+            f'<span style="color:{MUTED}">{" &middot; ".join(meta)}</span><span style="flex:1"></span>'
+            + "".join(chips) + "</div>")
+    cards = []
     for s in app.subtasks.values():
-        name = f'<a href="/projects/*/tasks/{e(s.task_id)}/output/log" target="_top">{e(s.name)}</a>' if s.task_id \
-            else e(s.name)
-        where = f"on {e(s._address)}" if s._address else "and is starting"
-        lines.append(f'{name}<span style="{muted}"> runs {e(s.image)} {where}</span>')
+        name = (f'<a href="/projects/*/tasks/{e(s.task_id)}/output/log" target="_top">{e(s.name)}</a>'
+                if s.task_id else e(s.name))
+        where = e(s._address) if s._address else "no address yet"
+        cards.append((statuses.get(s.task_id or ""), name, f"subtask &middot; {e(s.image)} &middot; {where}"))
     for c in app.components.values():
-        if c.route:
-            where = f"reached by route {e(c.route)}"
-        elif c.base:
-            where = f"reached at {e(c.base)}"
-        else:
-            where = "not resolved yet"
-        lines.append(f'{e(c.name)}<span style="{muted}"> ({e(c.kind)}) is {where}</span>')
-    return ('<div style="font-size:15px;line-height:1.9;color:inherit">'
-            + "".join(f"<div>{x}</div>" for x in [head, *lines]) + "</div>")
+        where = f"route {e(c.route)}" if c.route else (e(c.base) if c.base else "not resolved")
+        cards.append((statuses.get(c.instance_id or ""), e(c.name), f"{e(c.kind)} &middot; {where}"))
+    grid = ""
+    if cards:
+        grid = ('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;'
+                'margin-top:12px">' + "".join(
+                    f'<div style="border:1px solid {BORDER};border-radius:8px;padding:8px 12px;min-width:0">'
+                    f'<div>{_dot(st)}<span style="font-weight:500">{name}</span></div>'
+                    f'<div style="font-size:12px;color:{MUTED};overflow:hidden;text-overflow:ellipsis;'
+                    f'white-space:nowrap">{sub}</div></div>' for st, name, sub in cards) + "</div>")
+    return f'<div style="font-size:14px;line-height:1.6;color:inherit">{head}{grid}</div>'
+
+
+def _number(v: float) -> str:
+    """A score or measure as the page shows it: two decimals below 10, thousands separators above."""
+    return f"{v:.2f}" if abs(v) < 10 else f"{v:,.0f}"
+
+
+def _tile(label: str, value: str, sub: str = "", sub_colour: str = "") -> str:
+    return (f'<div style="background:{SOFT};border-radius:8px;padding:10px 12px;min-width:0">'
+            f'<div style="font-size:12px;color:{MUTED};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'
+            f'{label}</div><div style="font-size:22px;font-weight:600;line-height:1.3">{value}</div>'
+            f'<div style="font-size:12px;color:{sub_colour or MUTED}">{sub or "&nbsp;"}</div></div>')
+
+
+def _group(title: str, tiles: list[str]) -> str:
+    return (f'<div style="min-width:0"><div style="font-size:12px;color:{MUTED};margin-bottom:6px">{title}</div>'
+            '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px">'
+            + "".join(tiles) + "</div></div>")
+
+
+def _label(name: str) -> str:
+    return name.replace("_", " ").capitalize()
+
+
+def summary_html(app: "App", traces: list[dict] | None) -> str:
+    """`App/summary`: live numbers from the instance's own traces (requests, failures, p95 latency, tokens per
+    request, ratings), and the eval scores this version was published with against the version before it."""
+    e, traces = html.escape, traces or []
+    if traces:
+        n = len(traces)
+        failed = sum(t.get("status") == "error" for t in traces)
+        lat = sorted(float(t.get("duration_ms") or 0) for t in traces)
+        p95 = lat[min(n - 1, int(0.95 * n))]
+        tokens = sum(int(t.get("tokens_in") or 0) + int(t.get("tokens_out") or 0) for t in traces) / n
+        rated = [t["feedback"]["score"] for t in traces if t.get("feedback")]
+        live = [_tile("Requests", f"{n:,}", f"{100 * failed / n:.0f}% failed"),
+                _tile("p95 latency", _ms(p95), "from traces"),
+                _tile("Tokens / request", f"{tokens:,.0f}",
+                      f"{sum(1 for x in rated if x > 0)} of {len(rated)} rated up" if rated else "none rated yet")]
+    else:
+        live = [_tile("Requests", "0", "none yet")]
+    scores = (getattr(app, "_version_cfg", None) or {}).get("scores") or {}
+    prev = getattr(app, "previous_version", None) or {}
+    before = prev.get("scores") or {}
+    quality = []
+    for k, v in list(scores.items())[:6]:
+        sub = ""
+        if k in before:
+            d = float(v) - float(before[k])
+            sub = "same" if abs(d) < 1e-9 else ("+" if d > 0 else "&minus;") + _number(abs(d))
+        quality.append(_tile(e(_label(k)), _number(float(v)), sub))
+    title = "Quality at publish" + (f", vs {e(prev['number'])}" if before else "")
+    groups = [_group("Live", live)]
+    groups.append(_group(title, quality) if quality else
+                  _group("Quality at publish", [_tile("Eval scores", "&mdash;", "none recorded")]))
+    return ('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px;'
+            'font-size:14px;color:inherit">' + "".join(groups) + "</div>")
+
+
+def _input_text(value) -> str:
+    if isinstance(value, dict):
+        value = next((v for v in value.values() if isinstance(v, str)), None) or next(iter(value.values()), "")
+    text = str(value if value is not None else "")
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def requests_html(traces: list[dict] | None, rows: int = 6) -> str:
+    """`App/requests`: the latest requests from the instance's own traces - when, the input, its tag when it is not
+    production, latency, tokens, and failures."""
+    import time as _time
+    e = html.escape
+    traces = list(traces or [])[-rows:][::-1]
+    if not traces:
+        return '<div style="font-size:14px">No requests yet.</div>'
+    cell = f"padding:6px 8px 6px 0;border-top:1px solid {BORDER};vertical-align:top"
+    head = "".join(f'<th style="text-align:{a};font-weight:400;color:{MUTED};padding:0 8px 6px 0">{h}</th>'
+                   for h, a in (("When", "left"), ("Input", "left"), ("Latency", "right"), ("Tokens", "right")))
+    body = []
+    for t in traces:
+        when = _time.strftime("%H:%M:%S", _time.gmtime(float(t.get("start") or 0)))
+        tags = [x for x in t.get("tags") or [] if x != "production"]
+        tag = "".join(f" {_chip(e(x))}" for x in tags)
+        fail = f' <span style="color:{STOPPED_COLOUR}">failed</span>' if t.get("status") == "error" else ""
+        tokens = int(t.get("tokens_in") or 0) + int(t.get("tokens_out") or 0)
+        body.append(f'<tr><td style="{cell};color:{MUTED};white-space:nowrap">{when}</td>'
+                    f'<td style="{cell}">{e(_input_text(t.get("input")))}{tag}{fail}</td>'
+                    f'<td style="{cell};text-align:right;white-space:nowrap">{_ms(float(t.get("duration_ms") or 0))}</td>'
+                    f'<td style="{cell};text-align:right">{tokens:,}</td></tr>')
+    return ('<table style="width:100%;border-collapse:collapse;font-size:13px;color:inherit">'
+            f"<tr>{head}</tr>{''.join(body)}</table>")
+
+
+def page(app: "App") -> dict[str, str]:
+    """Every value the instance page reads, as of now: what the runtime writes each minute."""
+    traces = app.tracer.traces()
+    return {"App/overview": overview_html(app, app.statuses()), "App/summary": summary_html(app, traces),
+            "App/steps": steps_html(traces, app.tracer.mode), "App/requests": requests_html(traces)}
 
 
 STEP_ROWS = 10   # most rows the step breakdown shows
