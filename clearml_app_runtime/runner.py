@@ -27,6 +27,7 @@ os.environ["CLEARML_APP_VERSION"] = (task.get_parameters_as_dict().get("Args") o
 module = importlib.import_module(settings["ENTRY_MODULE"])
 entry = getattr(module, settings["ENTRY_NAME"])
 app = next(v for v in vars(module).values() if type(v).__name__ == "App")
+app.overview()  # now that the module has declared what it uses (services, prompts, data)
 
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import HTMLResponse, JSONResponse  # noqa: E402
