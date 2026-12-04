@@ -1,0 +1,10 @@
+{"inputs": {"message": "My internet has been down since this morning and I work from home!"}, "expected": {"category": "connectivity", "urgency": "high"}}
+{"inputs": {"message": "I was charged twice this month, please refund one of the payments."}, "expected": {"category": "billing", "urgency": "normal"}}
+{"inputs": {"message": "How do I change the email address on my account?"}, "expected": {"category": "account", "urgency": "low"}}
+{"inputs": {"message": "The router's power light is off and it does not turn on any more."}, "expected": {"category": "hardware", "urgency": "high"}}
+{"inputs": {"message": "We are moving to Leeds next month, can you move our service?"}, "expected": {"category": "moving", "urgency": "normal"}}
+{"inputs": {"message": "I want to cancel, your competitor is half the price."}, "expected": {"category": "cancellation", "urgency": "high"}}
+{"inputs": {"message": "Speeds have been slow in the evenings for a week."}, "expected": {"category": "connectivity", "urgency": "normal"}}
+{"inputs": {"message": "When is my bill due this month?"}, "expected": {"category": "billing", "urgency": "low"}}
+{"inputs": {"message": "Can I get a second router for upstairs?"}, "expected": {"category": "hardware", "urgency": "low"}}
+{"inputs": {"message": "Please close my account at the end of the month."}, "expected": {"category": "cancellation", "urgency": "normal"}}

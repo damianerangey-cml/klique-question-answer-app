@@ -37,6 +37,21 @@ def call(session: Session, service: str, action: str, body: dict) -> dict:
     return data.get("data") or {}
 
 
+def _signature(fn: Callable) -> list[dict]:
+    """The entrypoint's parameters (name, type, default, required), so a UI can build a form for /invoke."""
+    import inspect
+    out = []
+    for p in inspect.signature(inspect.unwrap(fn)).parameters.values():
+        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        ann = p.annotation
+        typ = getattr(ann, "__name__", None) if ann is not inspect.Parameter.empty else None
+        out.append({"name": p.name, "type": typ or (str(ann) if ann is not inspect.Parameter.empty else None),
+                    "required": p.default is inspect.Parameter.empty,
+                    "default": None if p.default is inspect.Parameter.empty else p.default})
+    return out
+
+
 class Component:
     """A declared component: where it is, how to authenticate, and the instance behind it.
 
@@ -64,7 +79,8 @@ class Component:
         return {"Authorization": f"Bearer {self.token}", "Accept-Encoding": "identity"}
 
     def record(self) -> dict:
-        return {"kind": self.kind, "name": self.name, "route": self.route, "path": self.path,
+        return {"kind": self.kind, "name": self.name, "project": getattr(self, "project", None),
+                "route": self.route, "path": self.path,
                 "instance_id": self.instance_id, "app_id": self.app_id, "url": self.url}
 
     def __repr__(self) -> str:
@@ -140,11 +156,14 @@ class App:
         return next((t.split(":", 1)[1] for t in tags if t.startswith("app-number:")), "")
 
     # ------------------------------------------------------------------ components
-    def service(self, key: str, name: str, kind: str, route: str | None = None, path: str = "") -> Component:
-        """A component that runs as an app instance in the app's project: an LLM or embedding deployment, a vector
-        store, guardrails. Found by its instance name; its address is its static route (stable across relaunches)."""
+    def service(self, key: str, name: str, kind: str, route: str | None = None, path: str = "",
+                project: str | None = None) -> Component:
+        """A component that runs as an app instance: a model deployment, a vector store, any service. Found by its
+        instance name in `project` (default: the app's own project); its address is its route (stable across
+        relaunches)."""
         c = Component(self, key, kind, name, route, path)
-        project_id = self._project_id(self.project)
+        c.project = project or self.project
+        project_id = self._project_id(c.project)
         found = call(self.session, "tasks", "get_all_ex", {
             "project": [project_id], "name": f"^{re.escape(name)}$", "search_hidden": True,
             "status": ["in_progress", "queued", "created"], "order_by": ["-last_update"],
@@ -157,7 +176,7 @@ class App:
             urls = (routes[0].get("urls") or []) if routes else []
             c.base = (urls[0] if urls else "").rstrip("/")
         if not c.instance_id:
-            raise PlatformError(f"component {key!r}: no running instance named {name!r} in project {self.project!r}")
+            raise PlatformError(f"component {key!r}: no running instance named {name!r} in project {c.project!r}")
         if not c.base:
             raise PlatformError(f"component {key!r}: {name} has no address yet (route {route!r})")
         self.components[key] = c
@@ -227,6 +246,7 @@ class App:
         if self.deployed:
             return
         cfg = {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
+               "inputs": getattr(self, "entrypoint_inputs", None),
                "components": {k: c.record() for k, c in self.components.items()},
                "prompts": self.prompts, "tools": self.tools}
         self.version_task.set_configuration_object("App", config_text=json.dumps(cfg, indent=2),
@@ -246,6 +266,7 @@ class App:
                 page: str | None = None, min_scores: dict[str, float] | None = None) -> dict:
         from .publish import publish
         self.entrypoint = f"{entrypoint.__module__}:{entrypoint.__name__}"
+        self.entrypoint_inputs = _signature(entrypoint)
         self._save_config()
         return publish(self, entrypoint, files, requirements, queue, page, min_scores)
 

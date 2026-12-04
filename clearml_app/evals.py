@@ -41,7 +41,7 @@ def _ask_judge(judge, prompt: str) -> str:
 def _correctness(row, output, trace, judge):
     if not row.get("expected") or judge is None:
         return None
-    answer = output.get("answer") if isinstance(output, dict) else str(output)
+    answer = output.get("answer") if isinstance(output, dict) and "answer" in output else json.dumps(output, default=str)
     verdict = _ask_judge(judge, (
         "Does the ANSWER give the same essential information as the REFERENCE? Reply with one word, yes or no.\n\n"
         f"QUESTION: {json.dumps(row['inputs'])}\nREFERENCE: {row['expected']}\nANSWER: {answer}"))
@@ -115,8 +115,9 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
             except Exception:  # noqa: BLE001
                 v = None
             scores[n] = None if v is None else float(v)
-        results.append({"question": json.dumps(row["inputs"])[:200], "answer": str(
-            output.get("answer") if isinstance(output, dict) else output)[:300],
+        shown = output.get("answer") if isinstance(output, dict) and "answer" in output else output
+        results.append({"input": json.dumps(row["inputs"])[:200],
+                        "output": (shown if isinstance(shown, str) else json.dumps(shown, default=str))[:300],
             "error": error, "latency_ms": round(latencies[-1]), "tokens": trace["tokens_in"] + trace["tokens_out"],
             **scores})
         print(f"eval {i + 1}/{len(rows)}: " + ", ".join(f"{k}={v}" for k, v in scores.items()), flush=True)
