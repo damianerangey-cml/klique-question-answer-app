@@ -27,11 +27,13 @@ llm = app.service("llm", "chat-model", kind="llm", route="qa-chat-model", path="
 # private to this app
 vectors = app.subtask("vectors", image="qdrant/qdrant:v1.12.4", command="/qdrant/qdrant", working_dir="/qdrant",
                       port=6333)
-# the llama.cpp server from the platform's llama.cpp image; the model file is fetched with huggingface_hub first
+# the llama.cpp server from the platform's llama.cpp image (which runs its own main.py unless told to run ours); the
+# model file is fetched with huggingface_hub first
 FETCH = ("from huggingface_hub import hf_hub_download as get; import os; "
          "os.symlink(get('nomic-ai/nomic-embed-text-v1.5-GGUF', 'nomic-embed-text-v1.5.Q4_K_M.gguf'), '/tmp/embed.gguf')")
 embedder = app.subtask("embedder", image="clearml/apps:llama_cpp_model_deployment-task-1.17.2-3676", port=8081,
                        requirements=["huggingface_hub"],
+                       container_args="-e CLEARML_AGENT_FORCE_EXEC_SCRIPT=.:subtask_main.py",
                        command=f'sh -c "rm -f /tmp/embed.gguf; $SUBTASK_PYTHON -c \\"{FETCH}\\" && exec /llama-server-cpu '
                                '--embedding --host 0.0.0.0 --port 8081 --alias embed -c 2048 -m /tmp/embed.gguf"')
 app.start_subtasks(queue=os.environ.get("QUEUE"))

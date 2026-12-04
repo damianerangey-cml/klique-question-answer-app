@@ -40,10 +40,12 @@ class Subtask:
     """A declared subtask. `url` and `headers` work like a service's, so the code that calls it does not care."""
 
     def __init__(self, app: "App", name: str, image: str, command: str, port: int, env: dict[str, str] | None,
-                 working_dir: str | None, queue: str | None, requirements: list[str] | None):
+                 working_dir: str | None, queue: str | None, requirements: list[str] | None,
+                 container_args: str = ""):
         self.app, self.name, self.image, self.command, self.port = app, name, image, command, int(port)
         self.env, self.working_dir, self.queue = dict(env or {}), working_dir, queue
         self.requirements = list(requirements or [])
+        self.container_args = container_args
         self.task_id: str | None = None
         self._address: str | None = None
 
@@ -73,7 +75,7 @@ class Subtask:
                        "Internal: no external endpoint. Stops when its main task stops.",
             "script": {"diff": shim, "entry_point": "subtask_main.py", "working_dir": ".", "binary": "python3",
                        "requirements": {"pip": "\n".join(["clearml>=2.0", *self.requirements])}},
-            "container": {"image": self.image, "arguments": ""},
+            "container": {"image": self.image, "arguments": self.container_args},
             "hyperparams": {"Subtask": {k: {"section": "Subtask", "name": k, "value": v} for k, v in params.items()}},
         })["id"]
         call(self.app.session, "tasks", "enqueue", {"task": created, "queue_name": self.queue or queue,

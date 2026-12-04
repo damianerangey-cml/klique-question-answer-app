@@ -234,12 +234,13 @@ class App:
     # ------------------------------------------------------------------ subtasks
     def subtask(self, name: str, image: str, port: int, command: str = "", env: dict[str, str] | None = None,
                 working_dir: str | None = None, queue: str | None = None,
-                requirements: list[str] | None = None) -> "Subtask":
+                requirements: list[str] | None = None, container_args: str = "") -> "Subtask":
         """Declare a service only this app uses: started by the app's main task as a subtask, on the same network, with
         no external endpoint (see clearml_app.subtasks). `command` runs in `image` and listens on `port`.
-        `queue` defaults to the main task's own queue."""
+        `queue` defaults to the app's queue. `container_args`: docker-style arguments for the subtask's container
+        (`-e NAME=value` sets the agent's environment there)."""
         from .subtasks import Subtask
-        s = Subtask(self, name, image, command, port, env, working_dir, queue, requirements)
+        s = Subtask(self, name, image, command, port, env, working_dir, queue, requirements, container_args)
         self.subtasks[name] = s
         self.use("subtask", name, image=image, port=int(port))
         return s
