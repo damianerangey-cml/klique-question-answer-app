@@ -18,10 +18,8 @@ llm = app.service("llm", "chat-model", kind="llm", route="qa-chat-model", path="
 embedder = app.service("embedder", "embed-model", kind="embed", route="qa-embed-model", path="/embed")
 vectors = app.service("vectors", "vector-store", kind="vector", route="qa-vector-store")
 
-SYSTEM_PROMPT = app.prompt("system", """You are Northwind's support assistant. Answer the customer's question using \
-only the support articles and the network status below. If a network status is given, tell the customer about it \
-first. Then give the steps in order, briefly, and stop. Only when the articles do not answer the question at all, say \
-you do not know and suggest chatting with a person in the app.""")
+# the system prompt comes from the prompt registry: whichever version `production` points at
+SYSTEM_PROMPT = app.prompt("support-system")
 
 COLLECTION = "product-docs"
 # what the status tool knows; a real team would call their network status API here
@@ -51,7 +49,7 @@ def generate(question: str, articles: list[dict], status: str | None) -> str:
         context += f"\n\nNetwork status: {status}"
     body = requests.post(f"{llm.url}/v1/chat/completions", headers=llm.headers, timeout=180, json={
         "model": "chat", "temperature": 0.2, "max_tokens": 300,
-        "messages": [{"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{context}"},
+        "messages": [{"role": "system", "content": f"{SYSTEM_PROMPT.template}\n\n{context}"},
                      {"role": "user", "content": question}]}).json()
     current_span().usage(body)
     return body["choices"][0]["message"]["content"].strip()

@@ -81,7 +81,7 @@ class App:
         self.deployed = deployed
         self.session: Session = task.session
         self.components: dict[str, Component] = {}
-        self.prompts: dict[str, str] = {}
+        self.prompts: dict[str, dict] = {}  # name -> the registry version this run loaded
         self.tools: dict[str, dict] = {}
         self.entrypoint: str | None = None
         self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
@@ -122,7 +122,6 @@ class App:
         instance.update_parameters({"App/name": name, "App/project": project, "App/version_task": version_id})
         app = cls(project, name, instance, version, deployed=True)
         cfg = json.loads(version.get_configuration_object("App") or "{}")
-        app.prompts = cfg.get("prompts") or {}
         print(f"clearml_app: {name} - serving version {version_id} ({app.version_number or 'draft'})", flush=True)
         return app
 
@@ -194,14 +193,18 @@ class App:
             return token
 
     # ------------------------------------------------------------------ prompts, tools, tracing
-    def prompt(self, key: str, text: str) -> str:
-        """Record a prompt on the version, so a change shows as a diff between versions. Returns it unchanged
-        (in a published app, the published version's text)."""
+    def prompt(self, name: str, alias: str | None = "production", version: int | None = None):
+        """A prompt from the prompt registry (clearml_app.prompts), by alias (default `production`) or version number.
+        The version it resolved to is recorded on this run, so versions show which prompt they ran with. A published
+        app resolves the alias when it starts: moving the alias changes the prompt without publishing again."""
+        from . import prompts
+        p = prompts.load(name, alias=alias, version=version)
+        self.prompts[name] = {**p.ref(), "alias": alias if version is None else None, "template": p.template}
         if self.deployed:
-            return self.prompts.get(key, text)
-        self.prompts[key] = text
-        self._save_config()
-        return text
+            self.task.update_parameters({f"Prompts/{name}": f"v{p.version}" + (f" ({alias})" if version is None else "")})
+        else:
+            self._save_config()
+        return p
 
     def trace(self, fn: Callable | None = None, *, kind: str = "chain", name: str | None = None):
         """Decorator: record each call of this function as a span (retriever, llm, tool, embed, chain...)."""

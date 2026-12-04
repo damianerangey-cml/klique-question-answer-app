@@ -74,6 +74,21 @@ def wait_for_components(limit_s: int = 3600) -> None:
 if args.wait:
     wait_for_components()
 
+from clearml_app import prompts  # noqa: E402
+
+
+def ensure_prompt() -> None:
+    """A fresh workspace gets the prompt as version 1, `production`. An existing prompt is left alone: its versions
+    and aliases are managed in the registry, not by this script."""
+    try:
+        prompts.load("support-system", alias="production")
+    except prompts.PromptError:
+        with open(os.path.join(HERE, "prompts", "support-system.txt")) as f:
+            p = prompts.register("support-system", f.read().strip(), alias="production", message="first version")
+        print(f"registered prompt {p.name} v{p.version} (production)", flush=True)
+
+
+ensure_prompt()
 import assistant  # noqa: E402  - registers the app and starts this run's version
 
 app = assistant.app
