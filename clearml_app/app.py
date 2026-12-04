@@ -17,7 +17,7 @@ from typing import Any, Callable
 from clearml import Task
 from clearml.backend_api import Session
 
-from .trace import Tracer, tagged
+from .trace import Tracer, mark_use, ref_key, tagged
 
 APP_TAG = "app"
 VERSION_TAG = "app-version"
@@ -66,7 +66,12 @@ class Component:
         self.base: str = ""
 
     @property
+    def ref(self) -> str:
+        return ref_key("external" if self.kind == "external" else "service", self.name)
+
+    @property
     def url(self) -> str:
+        mark_use(self.ref)  # inside a traced function, the span records the component it called
         return self.base + self.path
 
     @property
@@ -75,6 +80,7 @@ class Component:
 
     @property
     def headers(self) -> dict[str, str]:
+        mark_use(self.ref)
         # ask for plain responses: one hop through the router labels a body gzip without compressing it
         return {"Authorization": f"Bearer {self.token}", "Accept-Encoding": "identity"}
 
@@ -98,6 +104,8 @@ class App:
         self.session: Session = task.session
         self.components: dict[str, Component] = {}
         self.prompts: dict[str, dict] = {}  # name -> the registry version this run loaded
+        self.uses: dict[str, dict] = {}     # "<type>:<name>" -> the reference, as the version records it
+        self._version_cfg: dict = {}        # deployed: the published version's recorded config
         self.tools: dict[str, dict] = {}
         self.entrypoint: str | None = None
         self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
@@ -138,6 +146,7 @@ class App:
         instance.update_parameters({"App/name": name, "App/project": project, "App/version_task": version_id})
         app = cls(project, name, instance, version, deployed=True)
         cfg = json.loads(version.get_configuration_object("App") or "{}")
+        app._version_cfg = cfg
         print(f"clearml_app: {name} - serving version {version_id} ({app.version_number or 'draft'})", flush=True)
         return app
 
@@ -180,7 +189,7 @@ class App:
         if not c.base:
             raise PlatformError(f"component {key!r}: {name} has no address yet (route {route!r})")
         self.components[key] = c
-        self._save_config()
+        self.use("service", name, id=c.instance_id, kind=kind, project=c.project, app_id=c.app_id, route=route)
         return c
 
     def external(self, key: str, url: str, kind: str = "external") -> Component:
@@ -188,8 +197,25 @@ class App:
         c = Component(self, key, kind, url, None, "")
         c.base = url.rstrip("/")
         self.components[key] = c
-        self._save_config()
+        self.use("external", url, kind=kind, url=c.base)
         return c
+
+    # ------------------------------------------------------------------ references
+    def use(self, type: str, name: str, version: Any = None, id: str | None = None, **fields: Any) -> dict:
+        """Record that this version uses something with a life of its own: a model, a dataset, a prompt, a service,
+        an external API, or anything else (`type` is free text). The version's Uses list shows every reference;
+        `id` (a platform object's id) or `url` lets a UI link to it. Services, prompts and eval sets record
+        themselves; call this for anything else the app depends on."""
+        ref = {"type": type, "name": name, "version": None if version is None else str(version), "id": id,
+               **{k: v for k, v in fields.items() if v is not None}}
+        self.uses[ref_key(type, name)] = ref
+        self._save_config()
+        return ref
+
+    def _recorded(self, type: str, name: str) -> dict | None:
+        """Deployed: the reference the published version recorded."""
+        return next((u for u in self._version_cfg.get("uses") or []
+                     if u.get("type") == type and u.get("name") == name), None)
 
     def _project_id(self, name: str) -> str:
         found = call(self.session, "projects", "get_all_ex", {"name": f"^{re.escape(name)}$", "search_hidden": True,
@@ -214,15 +240,16 @@ class App:
     # ------------------------------------------------------------------ prompts, tools, tracing
     def prompt(self, name: str, alias: str | None = "production", version: int | None = None):
         """A prompt from the prompt registry (clearml_app.prompts), by alias (default `production`) or version number.
-        The version it resolved to is recorded on this run, so versions show which prompt they ran with. A published
-        app resolves the alias when it starts: moving the alias changes the prompt without publishing again."""
+        The version it resolved to is recorded on this version. A published app runs the prompt version its version
+        recorded, whatever the alias points at now: moving an alias changes the next version, not a scored one."""
         from . import prompts
-        p = prompts.load(name, alias=alias, version=version)
-        self.prompts[name] = {**p.ref(), "alias": alias if version is None else None, "template": p.template}
-        if self.deployed:
-            self.task.update_parameters({f"Prompts/{name}": f"v{p.version}" + (f" ({alias})" if version is None else "")})
+        pinned = self._recorded("prompt", name) if self.deployed else None
+        if pinned and pinned.get("version"):
+            p = prompts.load(name, version=int(pinned["version"]))
         else:
-            self._save_config()
+            p = prompts.load(name, alias=alias, version=version)
+        self.prompts[name] = {**p.ref(), "alias": alias if version is None else None}
+        self.use("prompt", name, version=p.version, id=p.id, alias=alias if version is None else None)
         return p
 
     def trace(self, fn: Callable | None = None, *, kind: str = "chain", name: str | None = None):
@@ -248,9 +275,9 @@ class App:
         cfg = {"name": self.name, "project": self.project, "entrypoint": self.entrypoint,
                "inputs": getattr(self, "entrypoint_inputs", None),
                "components": {k: c.record() for k, c in self.components.items()},
-               "prompts": self.prompts, "tools": self.tools}
-        self.version_task.set_configuration_object("App", config_text=json.dumps(cfg, indent=2),
-                                                   description="The app's components, prompts and tools")
+               "uses": list(self.uses.values()), "prompts": self.prompts, "tools": self.tools}
+        self.version_task.set_configuration_object("App", config_text=json.dumps(cfg, indent=2, default=str),
+                                                   description="What the app version uses, its entrypoint and tools")
 
     # ------------------------------------------------------------------ evaluate and publish
     def evaluate(self, fn: Callable, eval_set: str, scorers: list, judge: Component | None = None) -> dict:

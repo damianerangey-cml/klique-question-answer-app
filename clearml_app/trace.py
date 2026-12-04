@@ -39,6 +39,7 @@ INPUT = "clearml.app.input"
 OUTPUT = "clearml.app.output"
 TAGS = "clearml.app.tags"            # on the root span: where the request came from (production, playground, eval...)
 APP = "clearml.app.name"
+USES = "clearml.app.uses"            # what a span touched: "<type>:<name>[@<version>]", resolved on the version's uses
 # OpenTelemetry GenAI semantic conventions
 OPERATION = "gen_ai.operation.name"
 TOKENS_IN = "gen_ai.usage.input_tokens"
@@ -82,6 +83,21 @@ def current_span() -> SpanHandle:
     return SpanHandle(otel.get_current_span())
 
 
+def ref_key(type_: str, name: str, version: Any = None) -> str:
+    return f"{type_}:{name}" + (f"@{version}" if version not in (None, "") else "")
+
+
+def mark_use(ref: str) -> None:
+    """Note on the running span that it used `ref` (a prompt formatted, a service's address taken...). Outside a
+    recording span it does nothing."""
+    span = otel.get_current_span()
+    if not span.is_recording():
+        return
+    seen = tuple((getattr(span, "attributes", None) or {}).get(USES) or ())
+    if ref not in seen:
+        span.set_attribute(USES, seen + (ref,))
+
+
 def _record(span: ReadableSpan) -> dict:
     """An OpenTelemetry span as the app's trace record keeps it."""
     a = dict(span.attributes or {})
@@ -103,7 +119,7 @@ def _record(span: ReadableSpan) -> dict:
         "parent_id": format(span.parent.span_id, "016x") if span.parent else None, "name": span.name, "kind": kind,
         "start": span.start_time / 1e9, "duration_ms": round((span.end_time - span.start_time) / 1e6, 1),
         "status": "error" if error else "ok", "error": error,
-        "inputs": load(a.pop(INPUT, None)), "outputs": load(a.pop(OUTPUT, None)),
+        "inputs": load(a.pop(INPUT, None)), "outputs": load(a.pop(OUTPUT, None)), "uses": list(a.pop(USES, None) or []),
         "attributes": {k: v for k, v in a.items() if k not in (TAGS, APP)},
     }
 

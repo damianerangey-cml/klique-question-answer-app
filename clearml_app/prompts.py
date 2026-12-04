@@ -1,8 +1,8 @@
 """A prompt registry on ClearML, in the shape of MLflow's, LangSmith's and Langfuse's.
 
 A prompt is a name; each change to it is a new, immutable, numbered version; aliases (`production`, `staging`...)
-point at one version and are moved without touching any app. Apps load a prompt by name and alias at runtime, so a
-prompt can change without a redeploy, and each app version records which prompt version it ran.
+point at one version and are moved without touching any app. An app version records the prompt version it loaded
+and a published app runs exactly that one: moving an alias affects the next version, never one already scored.
 
 Stored as ClearML models in the project `Prompts`: one model per version, named `<name> v<N>`, framework `prompt`,
 system tag `prompt`, the template in the model's design (`{"template": ..., "name": ..., "version": N}`), aliases as
@@ -46,11 +46,17 @@ class Prompt:
         return sorted({f for _, f, _, _ in string.Formatter().parse(self.template) if f})
 
     def format(self, **values: Any) -> str:
-        """The template with its {variables} filled in."""
+        """The template with its {variables} filled in. Inside a traced function, the span records the prompt."""
+        self._mark()
         return self.template.format(**values)
 
     def __str__(self) -> str:
+        self._mark()
         return self.template
+
+    def _mark(self) -> None:
+        from .trace import mark_use, ref_key
+        mark_use(ref_key("prompt", self.name, self.version))
 
     def ref(self) -> dict:
         return {"name": self.name, "version": self.version, "aliases": self.aliases, "id": self.id}

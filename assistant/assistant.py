@@ -49,7 +49,7 @@ def generate(question: str, articles: list[dict], status: str | None) -> str:
         context += f"\n\nNetwork status: {status}"
     body = requests.post(f"{llm.url}/v1/chat/completions", headers=llm.headers, timeout=180, json={
         "model": "chat", "temperature": 0.2, "max_tokens": 300,
-        "messages": [{"role": "system", "content": f"{SYSTEM_PROMPT.template}\n\n{context}"},
+        "messages": [{"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{context}"},
                      {"role": "user", "content": question}]}).json()
     current_span().usage(body)
     return body["choices"][0]["message"]["content"].strip()
