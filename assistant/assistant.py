@@ -29,7 +29,7 @@ vectors = app.subtask("vectors", image="qdrant/qdrant:v1.12.4", command="/qdrant
                       port=6333)
 # the embedding model is the app's own Python service (embed_server.py), shipped with the subtask
 embedder = app.subtask("embedder", script=os.path.join(os.path.dirname(os.path.abspath(__file__)), "embed_server.py"),
-                       port=8081, env={"PORT": "8081"}, requirements=["fastembed", "fastapi", "uvicorn"])
+                       port=8081, env={"PORT": "8081"}, requirements=["fastembed", "fastapi", "uvicorn", "opentelemetry-api<1.46"])
 app.start_subtasks(queue=os.environ.get("QUEUE"))
 
 # the system prompt comes from the prompt registry: whichever version `production` points at

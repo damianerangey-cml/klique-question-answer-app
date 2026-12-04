@@ -22,6 +22,9 @@ from .app import App, PlatformError, call
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_RUNTIME = "clearml_app_runtime"
 RUNTIME_NAMES = ("ENTRY_POINT", "REQUIREMENTS", "PORT", "HEALTH_PATH", "files")
+# OpenTelemetry 1.46.0 (2026-12-04) breaks FastAPI 0.165's built-in telemetry: every request answers 500
+# ("get_logger() takes 1 positional argument"). Kept below it until FastAPI follows.
+OTEL_PINS = ["opentelemetry-api>=1.25,<1.46", "opentelemetry-sdk>=1.25,<1.46"]
 
 
 def load_runtime(runtime: str | ModuleType | None) -> ModuleType:
@@ -44,7 +47,7 @@ def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[st
     port = int(runtime.PORT)
     # JSON is HOCON: the template's lines go in as they are (ASCII only - the manifest parser rejects anything else)
     lines = json.dumps(dashboard if dashboard is not None else templates.minimal()(app), ensure_ascii=True)
-    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "opentelemetry-sdk>=1.25", *runtime.REQUIREMENTS, *requirements])
+    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", *OTEL_PINS, *runtime.REQUIREMENTS, *requirements])
     desc = (app.run_task.comment or f"{app.name} {version}, from run {app.run_task.id}")
     desc = desc.encode("ascii", "replace").decode().replace('"', "'")[:300]
     subtask_entry = "" if not app.subtasks else f'''
