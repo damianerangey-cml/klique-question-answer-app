@@ -13,12 +13,14 @@ live app without the manifest changing:
 
     templates.service_health()                       # details, summary, steps and requests, request graphs, log
 
-The html uses the page's own colour variables (with fallbacks), so it reads as part of the page. A template is a plain
-function returning a list of line dicts: write your own the same way.
+The html uses the page's own colour variables (with fallbacks), so it reads as part of the page. Everything the details
+and the summary show links to the platform page that holds it, by the id the SDK recorded (`*_url`, the webapp's own
+routes). A template is a plain function returning a list of line dicts: write your own the same way.
 """
 from __future__ import annotations
 
 import html
+from urllib.parse import quote
 from typing import TYPE_CHECKING, Iterable
 
 if TYPE_CHECKING:
@@ -102,34 +104,96 @@ def _chip(text: str) -> str:
             f'color:{MUTED};white-space:nowrap">{text}</span>')
 
 
+# The webapp pages an id opens. `*` lets the webapp find the project itself.
+def task_url(task_id: str, tab: str = "") -> str:
+    return f"/projects/*/tasks/{quote(task_id)}" + (f"/{tab}" if tab else "")
+
+
+def model_url(model_id: str) -> str:
+    return f"/projects/*/models/{quote(model_id)}"
+
+
+def dataset_url(dataset_id: str) -> str:
+    return f"/datasets/simple/*/tasks/{quote(dataset_id)}"
+
+
+def instance_url(app_id: str, instance_id: str) -> str:
+    return f"/applications/{quote(app_id)}/instances/{quote(instance_id)}"
+
+
+def project_url(project_id: str) -> str:
+    return f"/projects/{quote(project_id)}/tasks"
+
+
+def compare_url(task_ids: list[str]) -> str:
+    return f"/projects/*/compare-tasks;ids={','.join(quote(t) for t in task_ids)}/scalars/values"
+
+
+def version_url(version: dict | None) -> str | None:
+    """A version's page: its model, or its task for versions recorded as tasks."""
+    if not version or not version.get("id"):
+        return None
+    return model_url(version["id"]) if version.get("kind", "model") == "model" else task_url(version["id"])
+
+
+def ref_url(ref: dict) -> str | None:
+    """The page of something a version uses, when it recorded an id the platform knows."""
+    if ref.get("type") in ("prompt", "model") and ref.get("id"):
+        return model_url(ref["id"])
+    if ref.get("type") == "dataset" and ref.get("id"):
+        return dataset_url(ref["id"])
+    if ref.get("instance_id") and ref.get("app_id"):
+        return instance_url(ref["app_id"], ref["instance_id"])
+    return None
+
+
+def _a(href: str | None, inner: str, plain: bool = False) -> str:
+    """`inner` linked to `href` (a webapp route); as it is when there is nowhere to go. `plain` keeps the text's own
+    colour, for blocks such as tiles and chips."""
+    if not href:
+        return inner
+    style = "color:inherit;text-decoration:none;display:block" if plain else "text-decoration:none"
+    return f'<a href="{html.escape(href)}" target="_top" style="{style}">{inner}</a>'
+
+
 def overview_html(app: "App", statuses: dict[str, str] | None = None) -> str:
     """`App/overview`: the app's details. A heading (version, identity, the code it was built from) with the prompts,
     data and models the version pins as chips; then a card per subtask and per service, with its platform status
     (`statuses`, by task id), what it runs and where. Plain HTML, no scripts."""
     e, statuses = html.escape, statuses or {}
     who = app.identity.get("name") or "?"
-    code = ((getattr(app, "_version_cfg", None) or {}).get("code") or {}).get("commit") or ""
-    meta = [f"runs as {e(who)}"] + ([f"code {e(code[:7])}"] if code else [])
+    cfg = getattr(app, "_version_cfg", None) or {}
+    code = (cfg.get("code") or {}).get("commit") or ""
+    run = cfg.get("run") or (app.version or {}).get("run")
+    task_id = getattr(app.task, "id", None)
+    project = getattr(app.task, "project", None)
+    meta = [f"runs as {e(who)}"]
+    if code:
+        meta.append("code " + _a(task_url(run, "execution") if run else None, e(code[:7])))
+    if isinstance(task_id, str):
+        meta.append("task " + _a(task_url(task_id), e(task_id[:7])))
     chips = []
     for u in app.uses.values():
         if u["type"] in ("prompt", "dataset", "model"):
             label = f"{u['type']} {e(u['name'])}" + (f" v{e(str(u['version']))}" if u.get("version") else "")
             if u.get("role"):
                 label += f" &middot; {e(str(u['role']))}"
-            chips.append(_chip(label))
+            chips.append(_a(ref_url(u), _chip(label)))
     head = (f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
-            f'<span style="font-weight:600;font-size:15px">{e(app.name)} {e(app.version_number or "")}</span>'
+            f'<span style="font-weight:600;font-size:15px">'
+            f'{_a(project_url(project) if isinstance(project, str) else None, e(app.name))} '
+            f'{_a(version_url(app.version), e(app.version_number or ""))}</span>'
             f'<span style="color:{MUTED}">{" &middot; ".join(meta)}</span><span style="flex:1"></span>'
             + "".join(chips) + "</div>")
     cards = []
     for s in app.subtasks.values():
-        name = (f'<a href="/projects/*/tasks/{e(s.task_id)}/output/log" target="_top">{e(s.name)}</a>'
-                if s.task_id else e(s.name))
+        name = _a(task_url(s.task_id, "log") if s.task_id else None, e(s.name))
         where = e(s._address) if s._address else "no address yet"
         cards.append((statuses.get(s.task_id or ""), name, f"subtask &middot; {e(s.image)} &middot; {where}"))
     for c in app.components.values():
         where = f"route {e(c.route)}" if c.route else (e(c.base) if c.base else "not resolved")
-        cards.append((statuses.get(c.instance_id or ""), e(c.name), f"{e(c.kind)} &middot; {where}"))
+        page = instance_url(c.app_id, c.instance_id) if c.instance_id and c.app_id else None
+        cards.append((statuses.get(c.instance_id or ""), _a(page, e(c.name)), f"{e(c.kind)} &middot; {where}"))
     grid = ""
     if cards:
         grid = ('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;'
@@ -146,11 +210,13 @@ def _number(v: float) -> str:
     return f"{v:.2f}" if abs(v) < 10 else f"{v:,.0f}"
 
 
-def _tile(label: str, value: str, sub: str = "", sub_colour: str = "") -> str:
-    return (f'<div style="background:{SOFT};border-radius:8px;padding:10px 12px;min-width:0">'
-            f'<div style="font-size:12px;color:{MUTED};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'
-            f'{label}</div><div style="font-size:22px;font-weight:600;line-height:1.3">{value}</div>'
-            f'<div style="font-size:12px;color:{sub_colour or MUTED}">{sub or "&nbsp;"}</div></div>')
+def _tile(label: str, value: str, sub: str = "", sub_colour: str = "", href: str | None = None) -> str:
+    return _a(href, f'<div style="background:{SOFT};border-radius:8px;padding:10px 12px;min-width:0;height:100%;'
+                    f'box-sizing:border-box">'
+                    f'<div style="font-size:12px;color:{MUTED};white-space:nowrap;overflow:hidden;'
+                    f'text-overflow:ellipsis">{label}</div>'
+                    f'<div style="font-size:22px;font-weight:600;line-height:1.3">{value}</div>'
+                    f'<div style="font-size:12px;color:{sub_colour or MUTED}">{sub or "&nbsp;"}</div></div>', plain=True)
 
 
 def _group(title: str, tiles: list[str]) -> str:
@@ -167,6 +233,10 @@ def summary_html(app: "App", traces: list[dict] | None) -> str:
     """`App/summary`: live numbers from the instance's own traces (requests, failures, p95 latency, tokens per
     request, ratings), and the eval scores this version was published with against the version before it."""
     e, traces = html.escape, traces or []
+    task_id = getattr(app.task, "id", None)
+    scalars_page = task_url(task_id, "scalars") if isinstance(task_id, str) else None
+    # the full traces, as the tracer uploaded them (`Tracer.flush`)
+    traces_page = task_url(task_id, "artifacts/other/traces/output") if isinstance(task_id, str) else None
     if traces:
         n = len(traces)
         failed = sum(t.get("status") == "error" for t in traces)
@@ -174,13 +244,17 @@ def summary_html(app: "App", traces: list[dict] | None) -> str:
         p95 = lat[min(n - 1, int(0.95 * n))]
         tokens = sum(int(t.get("tokens_in") or 0) + int(t.get("tokens_out") or 0) for t in traces) / n
         rated = [t["feedback"]["score"] for t in traces if t.get("feedback")]
-        live = [_tile("Requests", f"{n:,}", f"{100 * failed / n:.0f}% failed"),
-                _tile("p95 latency", _ms(p95), "from traces"),
+        live = [_tile("Requests", f"{n:,}", f"{100 * failed / n:.0f}% failed", href=traces_page),
+                _tile("p95 latency", _ms(p95), "from traces", href=scalars_page),
                 _tile("Tokens / request", f"{tokens:,.0f}",
-                      f"{sum(1 for x in rated if x > 0)} of {len(rated)} rated up" if rated else "none rated yet")]
+                      f"{sum(1 for x in rated if x > 0)} of {len(rated)} rated up" if rated else "none rated yet",
+                      href=scalars_page)]
     else:
         live = [_tile("Requests", "0", "none yet")]
-    scores = (getattr(app, "_version_cfg", None) or {}).get("scores") or {}
+    cfg = getattr(app, "_version_cfg", None) or {}
+    scores = cfg.get("scores") or {}
+    run = cfg.get("run") or (app.version or {}).get("run")
+    results_page = task_url(run, "plots") if run else None      # the eval's per-question results table
     prev = getattr(app, "previous_version", None) or {}
     before = prev.get("scores") or {}
     quality = []
@@ -189,8 +263,11 @@ def summary_html(app: "App", traces: list[dict] | None) -> str:
         if k in before:
             d = float(v) - float(before[k])
             sub = "same" if abs(d) < 1e-9 else ("+" if d > 0 else "&minus;") + _number(abs(d))
-        quality.append(_tile(e(_label(k)), _number(float(v)), sub))
-    title = "Quality at publish" + (f", vs {e(prev['number'])}" if before else "")
+        quality.append(_tile(e(_label(k)), _number(float(v)), sub, href=results_page))
+    title = "Quality at publish"
+    if before:
+        both = compare_url([run, prev["run"]]) if run and prev.get("run") else None
+        title += ", " + _a(both, f"vs {e(prev['number'])}")
     groups = [_group("Live", live)]
     groups.append(_group(title, quality) if quality else
                   _group("Quality at publish", [_tile("Eval scores", "&mdash;", "none recorded")]))

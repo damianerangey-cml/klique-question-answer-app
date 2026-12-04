@@ -94,8 +94,9 @@ def load(session, version_id: str) -> dict:
     found = call(session, "models", "get_all_ex", {"id": [version_id], "only_fields": ["id", "design", "system_tags", "task"]})
     if found.get("models"):
         m = found["models"][0]
+        task = m.get("task")
         return {"kind": "model", "id": m["id"], "number": _tag(m.get("system_tags"), "app-number"),
-                "design": m.get("design") or {}, "run": m.get("task")}
+                "design": m.get("design") or {}, "run": (task or {}).get("id") if isinstance(task, dict) else task}
     import json
     t = call(session, "tasks", "get_all_ex", {"id": [version_id], "search_hidden": True,
                                               "only_fields": ["id", "system_tags", "configuration.App"]})["tasks"][0]
@@ -104,14 +105,16 @@ def load(session, version_id: str) -> dict:
 
 
 def previous(app, number: str) -> dict | None:
-    """The version before `number` (the highest lower number) as {number, scores}, for comparing quality at publish.
-    None when there is none or it recorded no scores."""
+    """The version before `number` (the highest lower number) as {number, scores, run}, for comparing quality at
+    publish. None when there is none or it recorded no scores."""
     lower = [v for v in all_versions(app) if v["number"] and _number_key(v["number"]) < _number_key(number)]
     if not lower:
         return None
     v = lower[0]
-    scores = (load(app.session, v["id"]).get("design") or {}).get("scores") or {}
-    return {"number": v["number"], "scores": scores} if scores else None
+    before = load(app.session, v["id"])
+    scores = (before.get("design") or {}).get("scores") or {}
+    return {"number": v["number"], "scores": scores,
+            "run": (before.get("design") or {}).get("run") or before.get("run")} if scores else None
 
 
 def set_state(session, version: dict, **values: Any) -> None:

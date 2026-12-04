@@ -148,3 +148,45 @@ def test_the_html_panels_fit_their_content_and_the_details_come_first():
 def test_bars_are_coloured_by_the_spans_recorded_kind():
     out = templates.steps_html([trace(0, 40, 900)])
     assert templates.KIND_COLOURS["retriever"] in out and templates.KIND_COLOURS["llm"] in out
+
+
+def test_the_details_link_to_the_pages_that_hold_what_they_show():
+    app = make_app(FakePlatform())
+    app.version = {"kind": "model", "id": "ver-6", "number": "1.0.6"}
+    app._version_cfg = {"run": "run-6", "code": {"commit": "1eea98fc"}}
+    s = app.subtask("index", image="search:1", command="/bin/search", port=9000)
+    s.task_id = "t-index"
+    app.use("prompt", "system", version=3, id="p1")
+    app.use("dataset", "docs", version="1.0.0", id="d1")
+    app.use("dataset", "notes", version="2")                          # no id: nothing to link to
+    out = templates.overview_html(app)
+    assert 'href="/projects/proj-1/tasks"' in out                     # the app: its project
+    assert 'href="/projects/*/models/ver-6"' in out                   # the version
+    assert 'href="/projects/*/tasks/run-6/execution"' in out          # the code it was built from: its run
+    assert 'href="/projects/*/tasks/run-1"' in out                    # the main task
+    assert 'href="/projects/*/models/p1"' in out and 'href="/datasets/simple/*/tasks/d1"' in out
+    assert 'href="/projects/*/tasks/t-index/log"' in out
+    assert out.count("<a ") == 7 and 'target="_top"' in out
+
+
+def test_a_service_links_to_its_own_instance_page():
+    ref = {"type": "service", "name": "chat-model", "instance_id": "i-1", "app_id": "llama-cpp"}
+    assert templates.ref_url(ref) == "/applications/llama-cpp/instances/i-1"
+    assert templates.ref_url({"type": "service", "name": "x", "url": "https://elsewhere"}) is None
+
+
+def test_the_summary_links_live_numbers_to_the_instance_and_scores_to_the_eval():
+    app = make_app(FakePlatform())
+    app._version_cfg = {"run": "run-6", "scores": {"correctness": 0.9}}
+    app.previous_version = {"number": "1.0.5", "scores": {"correctness": 0.9}, "run": "run-5"}
+    out = templates.summary_html(app, [trace(0, 40, 900)])
+    assert 'href="/projects/*/tasks/run-1/artifacts/other/traces/output"' in out
+    assert 'href="/projects/*/tasks/run-1/scalars"' in out
+    assert 'href="/projects/*/tasks/run-6/plots"' in out
+    assert 'href="/projects/*/compare-tasks;ids=run-6,run-5/scalars/values"' in out
+    app.previous_version.pop("run")                                   # nothing to compare with: plain text
+    assert "compare-tasks" not in templates.summary_html(app, [])
+
+
+def test_links_escape_ids():
+    assert templates.task_url('x"><script>') == "/projects/*/tasks/x%22%3E%3Cscript%3E"
