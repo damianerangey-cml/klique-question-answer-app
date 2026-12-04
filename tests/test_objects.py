@@ -130,7 +130,8 @@ def test_publish_launches_as_the_service_user_when_asked():
     platform = FakePlatform()
     app = make_app(platform)
     platform.answer = (lambda orig: lambda s, a, b: (
-        {"users": [{"id": "svc-1", "name": "app-triage"}]} if (s, a) == ("users", "get_service_users")
+        {"queues": [{"id": "q1"}]} if (s, a) == ("queues", "get_all")
+        else {"users": [{"id": "svc-1", "name": "app-triage"}]} if (s, a) == ("users", "get_service_users")
         else {"app_ids": ["app-triage"]} if (s, a) == ("apps", "upload_custom_app")
         else {"instance": "inst-7"} if (s, a) == ("apps", "launch_instance")
         else orig(s, a, b)))(platform.answer)
@@ -217,10 +218,25 @@ def test_run_as_is_granted_exactly_what_the_version_uses():
     assert needed == [("project", "proj-1", "read_write", "its project: traces, instances, scalars"),
                       ("app", "app-triage", "read", "its catalogue app"),
                       ("model", v["id"], "read", "its version"),
-                      ("route", "route-1", "read", "service chat"),
                       ("model", "prompt-model-2", "read", "prompt instructions v2")]
     P.grant(app, "svc-1", needed)
     rules = [c[2] for c in platform.calls if c[:2] == ("permissions", "add_or_update_access_rule")]
-    assert [r["users"] for r in rules] == [["svc-1"]] * 5
-    assert len({r["id"] for r in rules}) == 5   # one rule per entity, stable across publishes
+    assert [r["users"] for r in rules] == [["svc-1"]] * 4
+    assert len({r["id"] for r in rules}) == 4   # one rule per entity, stable across publishes
+    assert all(r["entity_type"] != "route" for r in rules)
     assert P.grant(app, "svc-1", needed) == [r["id"] for r in rules]
+
+
+def test_run_as_on_a_queue_it_may_not_use_stops_before_anything_is_created():
+    from clearml_app import publish as P
+    platform = FakePlatform()
+    app = make_app(platform)
+    platform.answer = (lambda orig: lambda s, a, b: (
+        {"users": [{"id": "svc-1", "name": "app-triage"}]} if (s, a) == ("users", "get_service_users")
+        else {"queues": []} if (s, a) == ("queues", "get_all")
+        else orig(s, a, b)))(platform.answer)
+    fn = mock.MagicMock(__module__="triage", __name__="triage")
+    with pytest.raises(PlatformError, match="cannot use queue 'cpu'.*Nothing was created"):
+        P.publish(app, fn, [], [], "cpu", None, None, run_as="app-triage")
+    assert platform.models == {}
+    assert not any(c[:2] in (("apps", "upload_custom_app"), ("apps", "launch_instance")) for c in platform.calls)

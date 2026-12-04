@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import importlib
 import os
+import re
 import time
 from types import ModuleType
 from typing import Callable
@@ -156,12 +157,32 @@ def access_needed(app: App, version: dict, application: str) -> list[tuple[str, 
     needed = [("project", app.run_task.project, "read_write", "its project: traces, instances, scalars"),
               ("app", application, "read", "its catalogue app"),
               ("model", version["id"], "read", "its version")]
+    # routes are not granted: route access rules break permissions.get_access_rules on this server version
+    # ("module 'database.model' has no attribute 'route'"), taking the tenant's rule listing down with them
     for ref in (version.get("design") or {}).get("uses") or []:
-        if ref.get("type") == "service" and ref.get("route_id"):
-            needed.append(("route", ref["route_id"], "read", f"service {ref['name']}"))
-        elif ref.get("type") == "prompt" and ref.get("id"):
+        if ref.get("type") == "prompt" and ref.get("id"):
             needed.append(("model", ref["id"], "read", f"prompt {ref['name']} v{ref.get('version')}"))
     return needed
+
+
+def check_can_run(app: App, user_id: str, queue: str) -> None:
+    """Before anything is created: can the identity use the queue? Who may use compute is the queue's resource policy's
+    decision (its access rule names the groups allowed), so the SDK never grants it - it says what is missing."""
+    r = app.session.send_request("queues", "get_all", json={"name": f"^{re.escape(queue)}$", "only_fields": ["id"]},
+                                 headers={"X-ClearML-Impersonate-As": user_id})
+    if r.status_code == 200 and (r.json().get("data") or {}).get("queues"):
+        return
+    groups = []
+    try:
+        q = call(app.session, "queues", "get_all", {"name": f"^{re.escape(queue)}$", "only_fields": ["id"]})["queues"][0]["id"]
+        rules = call(app.session, "permissions", "get_access_rules", {}).get("rules") or []
+        groups = sorted({g.get("name") for r_ in rules if r_.get("entity_type") == "queue" and r_.get("entity_id") == q
+                         for g in r_.get("groups") or []})
+    except (PlatformError, IndexError, KeyError):
+        pass
+    raise PlatformError(f"run_as: the service user cannot use queue {queue!r}. Who may use a queue is set by its access "
+                        f"rules / resource policy{' (groups: ' + ', '.join(groups) + ')' if groups else ''}: add the "
+                        "service user to one of those groups, or publish to a queue it may use. Nothing was created.")
 
 
 def grant(app: App, user_id: str, needed: list[tuple[str, str, str, str]]) -> list[str]:
@@ -196,6 +217,8 @@ def publish(app: App, entrypoint: Callable, files: list[str], requirements: list
         if low:
             raise PlatformError(f"not published: eval scores below the bar: {low}")
     run_as_id = _service_user(app, run_as) if run_as else None
+    if run_as_id:
+        check_can_run(app, run_as_id, queue)  # before a version exists: a refused launch leaves nothing behind
 
     app.set_entrypoint(entrypoint)
     version = app.version or app.create_version()
