@@ -43,7 +43,7 @@ def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[st
           version_id: str, dashboard: list[dict] | None = None) -> str:
     port = int(runtime.PORT)
     # JSON is HOCON: the template's lines go in as they are (ASCII only - the manifest parser rejects anything else)
-    lines = json.dumps(dashboard if dashboard is not None else templates.minimal()(app.columns), ensure_ascii=True)
+    lines = json.dumps(dashboard if dashboard is not None else templates.minimal()(app), ensure_ascii=True)
     pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "opentelemetry-sdk>=1.25", *runtime.REQUIREMENTS, *requirements])
     desc = (app.run_task.comment or f"{app.name} {version}, from run {app.run_task.id}")
     desc = desc.encode("ascii", "replace").decode().replace('"', "'")[:300]
@@ -245,7 +245,7 @@ class AppSpec:
         number, app_id = self.version["number"], f"app-{app.name}"
         up = call(app.session, "apps", "upload_custom_app", {
             "config": base64.b64encode(_conf(app, app_id, number, queue, self.requirements, self.runtime,
-                                             self.version["id"], self.dashboard(app.columns)).encode()).decode(),
+                                             self.version["id"], self.dashboard(app)).encode()).decode(),
             "execution_files": _files(self.files, self.page, module, fn.__name__, self.runtime),
             "update_existing": True, "make_latest": True})
         self.application = (up.get("app_ids") or [app_id])[0]

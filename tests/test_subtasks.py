@@ -161,7 +161,10 @@ def test_the_instance_page_and_columns_come_from_the_spec():
     assert [c["variant"] for line in lines for c in line["contents"] if c["type"] == "scalar"] == \
         ["latency_p95_ms", "recall"]
     four = templates.service_health()([templates.column(str(i), "m", str(i)) for i in range(4)])
-    assert [len(line["contents"]) for line in four if line["contents"][0]["type"] == "scalar"] == [2, 2]
+    assert [len(line["contents"]) for line in four if line["contents"][0]["type"] == "scalar"] == [4]  # one strip
+    assert [len(line["contents"]) for line in four if line["contents"][0]["type"] == "scalar-histogram"] == [2]
+    # the overview is sized to what it lists: vectors (subtask) + the dataset reference... here one subtask
+    assert lines[0]["style"]["height"] == f"{72 + 22 * 1}px"
     assert "log" in kinds
     assert platform.models[created["version_id"]]["design"]["columns"] == cols
     assert "name: subtask_queue" in conf

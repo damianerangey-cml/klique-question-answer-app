@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING, Iterable
 if TYPE_CHECKING:
     from .app import App
 
-REQUEST_GRAPHS = (("requests", ["latency_p50_ms", "latency_p95_ms"]), ("requests", ["per_minute", "errors"]))
+REQUEST_GRAPHS = (("Latency (ms)", "requests", ["latency_p50_ms", "latency_p95_ms"]),
+                  ("Requests per minute", "requests", ["per_minute", "errors"]))
 
 
 def column(title: str, metric: str, variant: str) -> dict:
@@ -26,33 +27,47 @@ def column(title: str, metric: str, variant: str) -> dict:
     return {"title": title, "metric": metric, "variant": variant}
 
 
-def service_health(graphs: Iterable[tuple[str, list[str]]] = REQUEST_GRAPHS, log: bool = True) -> callable:
-    """Overview panel, one tile per column, a graph per (metric, variants), and the log."""
-    def lines(columns: list[dict]) -> list[dict]:
-        out = [{"contents": [{"type": "html", "title": "Overview", "text": "${hyperparams.App.overview.value}"}],
-                "style": {"height": "260px"}}]
-        # the columns as tiles, at most three to a line and the lines balanced (4 -> 2 + 2, 5 -> 3 + 2)
-        tiles = [{"type": "scalar", "title": c["title"], "metric": c["metric"], "variant": c["variant"]}
-                 for c in columns[:6]]
-        rows = -(-len(tiles) // 3)
-        for i in range(rows):
-            per = -(-len(tiles) // rows)
-            if tiles[i * per:(i + 1) * per]:
-                out.append({"contents": tiles[i * per:(i + 1) * per], "style": {"height": "110px"}})
-        for metric, variants in graphs:
-            out.append({"contents": [{"type": "scalar-histogram", "title": f"{metric}: {', '.join(variants)}",
-                                      "metric": metric, "variants": list(variants)}]})
+def _overview_rows(app) -> int:
+    if app is None:
+        return 4
+    return (len(getattr(app, "subtasks", {}) or {}) + len(getattr(app, "components", {}) or {})
+            + sum(1 for u in (getattr(app, "uses", {}) or {}).values() if u.get("type") in ("prompt", "dataset", "model")))
+
+
+def _overview(app) -> dict:
+    """The overview, sized to what it lists (a heading line plus one 22px row per subtask, service and reference)."""
+    return {"contents": [{"type": "html", "title": "", "text": "${hyperparams.App.overview.value}"}],
+            "style": {"height": f"{72 + 22 * _overview_rows(app)}px"}}
+
+
+def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True) -> callable:
+    """The overview, the columns as one strip of small stat tiles, the graphs side by side, and the log.
+
+    `graphs`: (title, metric, [variants]) - or (metric, [variants]) - per graph; up to three share a line."""
+    def lines(app_or_columns) -> list[dict]:
+        app = None if isinstance(app_or_columns, list) else app_or_columns
+        columns = app_or_columns if app is None else list(getattr(app, "columns", []) or [])
+        out = [_overview(app)]
+        if columns:
+            out.append({"contents": [{"type": "scalar", "title": c["title"], "metric": c["metric"],
+                                      "variant": c["variant"]} for c in columns[:8]]})
+        charts = []
+        for g in graphs:
+            title, metric, variants = g if len(g) == 3 else (f"{g[0]}: {', '.join(g[1])}", g[0], g[1])
+            charts.append({"type": "scalar-histogram", "title": title, "metric": metric, "variants": list(variants)})
+        for i in range(0, len(charts), 3):
+            out.append({"contents": charts[i:i + 3], "style": {"height": "200px"}})
         if log:
-            out.append({"contents": [{"type": "log", "title": "Log"}]})
+            out.append({"contents": [{"type": "log", "title": "Log"}], "style": {"height": "220px"}})
         return out
     return lines
 
 
 def minimal() -> callable:
-    """Just the address and the log (what an app got before templates)."""
-    def lines(columns: list[dict]) -> list[dict]:
-        return [{"contents": [{"type": "html", "title": "Overview", "text": "${hyperparams.App.overview.value}"}]},
-                {"contents": [{"type": "log", "title": "Log"}]}]
+    """The overview and the log."""
+    def lines(app_or_columns) -> list[dict]:
+        app = None if isinstance(app_or_columns, list) else app_or_columns
+        return [_overview(app), {"contents": [{"type": "log", "title": "Log"}], "style": {"height": "220px"}}]
     return lines
 
 
