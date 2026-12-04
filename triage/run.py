@@ -61,5 +61,5 @@ app.evaluate(triage.triage, eval_set="triage-golden", scorers=[category_match, u
 
 if args.publish:
     print(json.dumps(app.publish(triage.triage, files=[os.path.join(HERE, "triage.py")], requirements=["requests"],
-                                 queue=args.queue, min_scores={"category_match": 0.5}), indent=2))
+                                 queue=args.queue, run_as=os.environ.get("APP_RUN_AS") or None, min_scores={"category_match": 0.5}), indent=2))
 app.close()

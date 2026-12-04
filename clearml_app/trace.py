@@ -293,11 +293,28 @@ class Tracer:
             "trace_id": top["trace_id"], "app": self.app_name, "start": top["start"],
             "duration_ms": top["duration_ms"], "status": "error" if any(r["status"] != "ok" for r in records) else "ok",
             "tags": list((root.attributes or {}).get(TAGS) or []), "tokens_in": tokens_in, "tokens_out": tokens_out,
-            "input": top["inputs"], "output": top["outputs"], "feedback": None, "spans": records,
+            "input": top["inputs"], "output": self._output(top, records), "feedback": None, "spans": records,
         }
         with self._lock:
             self._done = (self._done + [trace])[-KEEP_TRACES:]
             self._new += 1
+
+    @staticmethod
+    def _output(top: dict, records: list[dict]) -> Any:
+        """The request's output: the root's own, else that of the outermost step under it that recorded one (a
+        request span wraps the entrypoint; the entrypoint's step holds what it returned)."""
+        if top["outputs"] is not None:
+            return top["outputs"]
+        children = {}
+        for r in records:
+            children.setdefault(r["parent_id"], []).append(r)
+        level = children.get(top["span_id"], [])
+        while level:
+            found = next((r["outputs"] for r in level if r["outputs"] is not None), None)
+            if found is not None:
+                return found
+            level = [c for r in level for c in children.get(r["span_id"], [])]
+        return None
 
     def trace(self, trace_id: str) -> dict | None:
         with self._lock:

@@ -83,7 +83,7 @@ scores = app.evaluate(assistant.answer, eval_set="support-golden",
 
 if args.publish:
     result = app.publish(assistant.answer, files=[os.path.join(HERE, "assistant.py")], requirements=["requests"],
-                         queue=args.queue, page=os.path.join(HERE, "chat.html"),
+                         queue=args.queue, run_as=os.environ.get("APP_RUN_AS") or None, page=os.path.join(HERE, "chat.html"),
                          min_scores={"retrieval_recall": 0.5})
     print(json.dumps(result, indent=2))
 app.close()

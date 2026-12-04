@@ -211,3 +211,11 @@ def test_publish_uses_any_module_that_meets_the_runtime_contract():
     assert load_runtime(custom) is custom
     with pytest.raises(PlatformError, match="does not provide"):
         load_runtime(types.ModuleType("half_a_runtime"))
+
+
+def test_a_request_output_comes_from_the_entrypoint_step_when_the_request_span_has_none():
+    t = tracer()
+    entry = t.wrap(lambda q: {"answer": q.upper()}, "answer", "chain")
+    with t.request("eval", inputs={"q": "hi"}) as trace_id:
+        entry("hi")
+    assert t.trace(trace_id)["output"] == {"answer": "HI"}
