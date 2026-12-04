@@ -1,7 +1,11 @@
 """Eval sets and evaluation.
 
-An eval set is a ClearML Dataset (in the app's project) holding `eval.jsonl`. Each row has `inputs` (the arguments
-of the entrypoint) and any of `expected` (the right answer), `expected_sources`, `expected_tools`.
+An eval set is a ClearML Dataset (in the app's project) holding `eval.jsonl`. Each row has `inputs` (the keyword
+arguments of the entrypoint); anything else in a row (`expected`, ...) is for the scorers, which decide what it means.
+
+A scorer is any function `(row, output, trace, judge) -> float | bool | None` (None = not applicable). Nothing here
+knows what kind of app it scores: there are no default scorers. `clearml_app.scorers` is an optional library of
+ready-made ones; pass the functions, or their names once the module that defines them is imported.
 
 `run_eval` calls the app once per row (each call traced and tagged `eval`), scores every row, and reports on the
 version: one scalar per scorer (title `eval`, series = scorer, the mean) and a per-row table.
@@ -30,47 +34,6 @@ def scorer(fn: Callable | None = None, *, name: str | None = None):
     return deco(fn) if fn else deco
 
 
-def _ask_judge(judge, prompt: str) -> str:
-    import requests
-    r = requests.post(f"{judge.url}/v1/chat/completions", headers=judge.headers, timeout=120, json={
-        "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 4})
-    return r.json()["choices"][0]["message"]["content"].strip().lower()
-
-
-@scorer(name="correctness")
-def _correctness(row, output, trace, judge):
-    if not row.get("expected") or judge is None:
-        return None
-    answer = output.get("answer") if isinstance(output, dict) and "answer" in output else json.dumps(output, default=str)
-    verdict = _ask_judge(judge, (
-        "Does the ANSWER give the same essential information as the REFERENCE? Reply with one word, yes or no.\n\n"
-        f"QUESTION: {json.dumps(row['inputs'])}\nREFERENCE: {row['expected']}\nANSWER: {answer}"))
-    return verdict.startswith("yes")
-
-
-@scorer(name="groundedness")
-def _groundedness(row, output, trace, judge):
-    if judge is None:
-        return None
-    context = " ".join(json.dumps(s.get("outputs"), default=str) for s in trace["spans"] if s["kind"] == "retriever")[:6000]
-    if not context:
-        return None
-    answer = output.get("answer") if isinstance(output, dict) else str(output)
-    verdict = _ask_judge(judge, (
-        "Is every claim in the ANSWER supported by the CONTEXT? Reply with one word, yes or no.\n\n"
-        f"CONTEXT: {context}\nANSWER: {answer}"))
-    return verdict.startswith("yes")
-
-
-@scorer(name="recall_at_k")
-def _recall(row, output, trace, judge):
-    want = row.get("expected_sources")
-    if not want or not isinstance(output, dict):
-        return None
-    got = [str(s).lower() for s in output.get("sources") or []]
-    return any(w.lower() in g or g in w.lower() for w in want for g in got)
-
-
 def eval_set(app, name: str, rows: list[dict] | None) -> str:
     dataset_project = f"{app.project}/{app.name}"
     if rows is None:
@@ -94,6 +57,10 @@ def eval_set(app, name: str, rows: list[dict] | None) -> str:
 def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
     ds = Dataset.get(dataset_project=f"{app.project}/{app.name}", dataset_name=name, only_completed=True)
     rows = [json.loads(line) for line in open(os.path.join(ds.get_local_copy(), "eval.jsonl")) if line.strip()]
+    unknown = [s for s in scorers if not callable(s) and s not in _SCORERS]
+    if unknown:
+        raise ValueError(f"unknown scorer(s) {unknown}: pass the function, or import the module that defines it "
+                         "(ready-made ones: clearml_app.scorers)")
     fns = [s if callable(s) else _SCORERS[s] for s in scorers]
     names = [getattr(s, "scorer_name", None) or (s if isinstance(s, str) else s.__name__) for s in scorers]
     results, latencies = [], []
@@ -104,8 +71,8 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
         try:
             with app.tracer.request("eval", tags=("eval",), inputs=row["inputs"]) as trace_id:
                 output = fn(**row["inputs"])
-        except Exception as e:  # noqa: BLE001 - a failing question scores zero, the run goes on
-            output, error = {"answer": "", "sources": []}, f"{type(e).__name__}: {e}"
+        except Exception as e:  # noqa: BLE001 - a failing row is recorded with its error, the run goes on
+            output, error = None, f"{type(e).__name__}: {e}"
         latencies.append((time.perf_counter() - t0) * 1000)
         trace = app.tracer.trace(trace_id) or {"spans": [], "tokens_in": 0, "tokens_out": 0}
         scores = {}
@@ -115,9 +82,8 @@ def run_eval(app, fn: Callable, name: str, scorers: list, judge) -> dict:
             except Exception:  # noqa: BLE001
                 v = None
             scores[n] = None if v is None else float(v)
-        shown = output.get("answer") if isinstance(output, dict) and "answer" in output else output
         results.append({"input": json.dumps(row["inputs"])[:200],
-                        "output": (shown if isinstance(shown, str) else json.dumps(shown, default=str))[:300],
+                        "output": (output if isinstance(output, str) else json.dumps(output, default=str))[:300],
             "error": error, "latency_ms": round(latencies[-1]), "tokens": trace["tokens_in"] + trace["tokens_out"],
             **scores})
         print(f"eval {i + 1}/{len(rows)}: " + ", ".join(f"{k}={v}" for k, v in scores.items()), flush=True)

@@ -4,13 +4,26 @@ Every decorated function is an OpenTelemetry span; nothing else is patched. Span
 semantic conventions where they apply (`gen_ai.operation.name`, `gen_ai.usage.input_tokens` / `output_tokens`,
 `gen_ai.response.model`, `gen_ai.tool.name`); the app's own fields use the `clearml.app.*` namespace.
 
-The app's span processor joins the process's tracer provider (it creates one only if the process has none), so spans
-from any other OpenTelemetry instrumentation in the same request land in the same trace. When a request's root span
-ends, its spans are kept as one trace record - written to the run's own task as the artifact `traces` (JSON lines,
-newest last, capped) with latency and token scalars, and served by a published app at /traces.
+The SDK adds to the host process and never takes it over:
 
-Set OTEL_EXPORTER_OTLP_ENDPOINT to also send every span to an OpenTelemetry collector (needs
-opentelemetry-exporter-otlp-proto-http). Writing happens on a background thread; if it fails, the app is unaffected.
+  * it never sets the process-wide tracer provider. If the process already has an OpenTelemetry SDK provider, the
+    app's span processor joins it (spans from other instrumentation in the same request land in the same trace, and
+    the host's own exporters see the app's spans). Otherwise the app uses a private provider, so a provider the host
+    sets up later still becomes the global one.
+  * a trace is complete when its last open span ends, whatever its parent is (a span from another provider, a remote
+    parent, or none).
+
+Where spans go is a setting (`App.create(tracing=...)` or CLEARML_APP_TRACING):
+
+  * `clearml` (default) - each trace is kept as one record on the run's own task (artifact `traces`, JSON lines,
+    newest last, capped) with latency and token scalars, and served by a published app at /traces
+  * `export`  - spans are produced and kept in memory for this process (evaluate and /traces still work) but nothing
+    is written to ClearML; send them anywhere with OpenTelemetry (the host's provider, or OTEL_EXPORTER_OTLP_ENDPOINT)
+  * `off`     - no spans: the decorators return the function unchanged
+
+With a private provider, OTEL_EXPORTER_OTLP_ENDPOINT sends every span to that collector (needs
+opentelemetry-exporter-otlp-proto-http); a joined provider exports with whatever the host configured. Writing happens
+on a background thread; if it fails, the app is unaffected.
 """
 from __future__ import annotations
 
@@ -32,6 +45,7 @@ from opentelemetry.trace import Status, StatusCode
 MAX_BYTES = 4096        # inputs and outputs are truncated to this many characters each
 KEEP_TRACES = 500       # the artifact keeps the newest traces
 FLUSH_SECONDS = 20
+MODES = ("clearml", "export", "off")
 
 # app attributes (OpenTelemetry custom namespace)
 KIND = "clearml.app.kind"            # chain | retriever | llm | embed | tool | custom
@@ -129,7 +143,8 @@ class _Collector(SpanProcessor):
 
     def __init__(self, on_trace: Callable[[list[ReadableSpan]], None]):
         self.on_trace = on_trace
-        self.open: dict[int, list[ReadableSpan]] = {}
+        self.done: dict[int, list[ReadableSpan]] = {}   # trace id -> its ended spans
+        self.running: dict[int, int] = {}               # trace id -> spans started and not yet ended
         self.lock = threading.Lock()
 
     def on_start(self, span, parent_context=None) -> None:
@@ -137,13 +152,20 @@ class _Collector(SpanProcessor):
         # under another instrumentation's server span
         if _tags.get() and (span.parent is None or (span.attributes or {}).get(KIND) == "request"):
             span.set_attribute(TAGS, list(_tags.get()))
+        with self.lock:
+            tid = span.context.trace_id
+            self.running[tid] = self.running.get(tid, 0) + 1
 
     def on_end(self, span: ReadableSpan) -> None:
+        # complete when the last span this processor saw start has ended - whatever the outermost span's parent is
         with self.lock:
-            self.open.setdefault(span.context.trace_id, []).append(span)
-            if span.parent is not None and not span.parent.is_remote:
+            tid = span.context.trace_id
+            self.done.setdefault(tid, []).append(span)
+            self.running[tid] = self.running.get(tid, 1) - 1
+            if self.running[tid] > 0:
                 return
-            spans = self.open.pop(span.context.trace_id)
+            del self.running[tid]
+            spans = self.done.pop(tid)
         self.on_trace(spans)
 
     def shutdown(self) -> None:
@@ -153,41 +175,61 @@ class _Collector(SpanProcessor):
         return True
 
 
-def _provider() -> TracerProvider:
-    """The process's tracer provider; one is created (and made global) only if the process has none."""
+_private: TracerProvider | None = None
+
+
+def _provider() -> tuple[TracerProvider, bool]:
+    """(the provider to use, whether it is the host's). The host's OpenTelemetry SDK provider if the process has
+    one; otherwise one private provider, shared by the process's apps and never made global."""
+    global _private
     current = otel.get_tracer_provider()
     if isinstance(current, TracerProvider):
-        return current
-    provider = TracerProvider()
-    if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
-        try:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-            from opentelemetry.sdk.trace.export import BatchSpanProcessor
-            provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-        except ImportError:
-            print("clearml_app: OTEL_EXPORTER_OTLP_ENDPOINT is set but opentelemetry-exporter-otlp-proto-http "
-                  "is not installed; spans are not exported", flush=True)
-    otel.set_tracer_provider(provider)
-    return otel.get_tracer_provider()
+        return current, True
+    if _private is None:
+        _private = TracerProvider()
+        if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+            try:
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+                from opentelemetry.sdk.trace.export import BatchSpanProcessor
+                _private.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+            except ImportError:
+                print("clearml_app: OTEL_EXPORTER_OTLP_ENDPOINT is set but opentelemetry-exporter-otlp-proto-http "
+                      "is not installed; spans are not exported", flush=True)
+    return _private, False
+
+
+def tracing_mode(value: str | None = None) -> str:
+    mode = (value or os.environ.get("CLEARML_APP_TRACING") or "clearml").strip().lower()
+    if mode not in MODES:
+        raise ValueError(f"tracing must be one of {', '.join(MODES)} (got {mode!r})")
+    return mode
 
 
 class Tracer:
     """Turns OpenTelemetry spans into the app's trace records and writes them to a task."""
 
-    def __init__(self, task: Any, app_name: str):
+    def __init__(self, task: Any, app_name: str, mode: str | None = None):
         self.task, self.app_name = task, app_name
-        self.otel = _provider().get_tracer("clearml_app")
-        _provider().add_span_processor(_Collector(self._keep))
+        self.mode = tracing_mode(mode)
         self._done: list[dict] = []
         self._new = 0
         self._lock = threading.Lock()
-        self._path = os.path.join(tempfile.mkdtemp(prefix="clearml-app-traces-"), "traces.jsonl")
         self._iteration = 0
         self._stop = threading.Event()
-        threading.Thread(target=self._loop, daemon=True).start()
+        self.otel = None
+        if self.mode == "off":
+            return
+        provider, self.joined = _provider()
+        self.otel = provider.get_tracer("clearml_app")
+        provider.add_span_processor(_Collector(self._keep))
+        if self.mode == "clearml":
+            self._path = os.path.join(tempfile.mkdtemp(prefix="clearml-app-traces-"), "traces.jsonl")
+            threading.Thread(target=self._loop, daemon=True).start()
 
     # --- recording -----------------------------------------------------------------------------------------------
     def wrap(self, fn: Callable, name: str | None, kind: str) -> Callable:
+        if self.otel is None:
+            return fn
         label = name or fn.__name__
 
         @functools.wraps(fn)
@@ -212,7 +254,11 @@ class Tracer:
 
     @contextlib.contextmanager
     def request(self, name: str, tags: tuple[str, ...] = (), inputs: Any = None) -> Iterator[str]:
-        """A request's root span (the runner and evaluate open one per call); yields its trace id."""
+        """A request's root span (the runner and evaluate open one per call); yields its trace id (None when
+        tracing is off)."""
+        if self.otel is None:
+            yield None
+            return
         token = _tags.set(tuple(_tags.get()) + tuple(tags))
         try:
             with self.otel.start_as_current_span(name, attributes={KIND: "request", APP: self.app_name},
@@ -276,6 +322,8 @@ class Tracer:
             self.flush()
 
     def flush(self, wait: bool = False) -> None:
+        if self.mode != "clearml":
+            return
         with self._lock:
             if not self._new:
                 return

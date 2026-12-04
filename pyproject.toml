@@ -13,4 +13,6 @@ dependencies = ["clearml>=2.0", "requests", "opentelemetry-sdk>=1.25"]
 otlp = ["opentelemetry-exporter-otlp-proto-http>=1.25"]
 
 [tool.setuptools]
-packages = ["clearml_app"]
+# clearml_app is the SDK; clearml_app_runtime is the default runtime that serves published apps (shipped with each
+# app, never imported by the SDK). Upstream they would be separate distributions.
+packages = ["clearml_app", "clearml_app_runtime"]

@@ -46,6 +46,7 @@ if args.wait:
     wait_for_routes(ROUTES, ready=docs_loaded)
 
 from clearml_app import prompts  # noqa: E402
+from clearml_app.scorers import correctness, groundedness, retrieval_recall  # noqa: E402  - optional library
 
 
 def ensure_prompt() -> None:
@@ -78,11 +79,11 @@ for q in TRY:
     print(f"Q: {q}\nA: {out['answer']}\n   sources: {out['sources']}\n")
 
 scores = app.evaluate(assistant.answer, eval_set="support-golden",
-                      scorers=["correctness", "groundedness", "recall_at_k"], judge=assistant.llm)
+                      scorers=[correctness, groundedness, retrieval_recall], judge=assistant.llm)
 
 if args.publish:
     result = app.publish(assistant.answer, files=[os.path.join(HERE, "assistant.py")], requirements=["requests"],
                          queue=args.queue, page=os.path.join(HERE, "chat.html"),
-                         min_scores={"recall_at_k": 0.5})
+                         min_scores={"retrieval_recall": 0.5})
     print(json.dumps(result, indent=2))
 app.close()

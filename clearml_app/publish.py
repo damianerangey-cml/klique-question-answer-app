@@ -1,24 +1,44 @@
 """Publish: package the app's files, upload them as a tenant-owned app, launch it, and record the result.
 
 Only platform APIs that exist today: apps.upload_custom_app (the code travels as execution_files, no image build),
-apps.launch_instance, apps.get_instance_info. The code that serves requests is runner.py, shipped with the app; it
-never runs in the developer's process.
+apps.launch_instance, apps.get_instance_info. The SDK does not serve: the code that serves requests comes from a
+runtime (default `clearml_app_runtime`, see its docstring for the contract), shipped with the app; it never runs in the
+developer's process.
 """
 from __future__ import annotations
 
 import base64
+import importlib
 import os
 import time
+from types import ModuleType
 from typing import Callable
 
 from .app import App, PlatformError, call
 
-PORT = 8080
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_RUNTIME = "clearml_app_runtime"
+RUNTIME_NAMES = ("ENTRY_POINT", "REQUIREMENTS", "PORT", "HEALTH_PATH", "files")
 
 
-def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[str]) -> str:
-    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "fastapi", "uvicorn", "opentelemetry-sdk>=1.25", *requirements])
+def load_runtime(runtime: str | ModuleType | None) -> ModuleType:
+    """The runtime module (by name or as a module), checked against the runtime contract."""
+    if isinstance(runtime, ModuleType):
+        module = runtime
+    else:
+        try:
+            module = importlib.import_module(runtime or DEFAULT_RUNTIME)
+        except ImportError as e:
+            raise PlatformError(f"runtime {runtime or DEFAULT_RUNTIME!r} is not installed: {e}") from e
+    missing = [n for n in RUNTIME_NAMES if not hasattr(module, n)]
+    if missing:
+        raise PlatformError(f"runtime {module.__name__} does not provide {', '.join(missing)}")
+    return module
+
+
+def _conf(app: App, app_id: str, version: str, queue: str, requirements: list[str], runtime: ModuleType) -> str:
+    port = int(runtime.PORT)
+    pip = ", ".join(f'"{r}"' for r in ["clearml>=2.0", "opentelemetry-sdk>=1.25", *runtime.REQUIREMENTS, *requirements])
     desc = (app.version_task.comment or f"{app.name}, published from version {app.version_task.id}")
     desc = desc.encode("ascii", "replace").decode().replace('"', "'")[:300]
     # ASCII only: the manifest parser rejects anything else
@@ -33,14 +53,14 @@ default_queue: "{queue}"
 task {{
   container {{ image: "python:3.11-slim" }}
   script {{
-    entry_point: "clearml_app_runner.py"
+    entry_point: "{runtime.ENTRY_POINT}"
     requirements {{ pip: [{pip}] }}
   }}
 }}
 
 controller {{
   max_idle_time_hour: 0
-  endpoint {{ port: {PORT}, type: http, liveliness_url: "http://localhost:{PORT}/health" }}
+  endpoint {{ port: {port}, type: http, liveliness_url: "http://localhost:{port}{runtime.HEALTH_PATH}" }}
 }}
 
 wizard {{
@@ -74,7 +94,7 @@ dashboard {{
 '''
 
 
-def _files(paths: list[str], page: str | None, entry_module: str, entry_name: str) -> list[dict]:
+def _files(paths: list[str], page: str | None, entry_module: str, entry_name: str, runtime: ModuleType) -> list[dict]:
     out = []
     for p in paths:
         with open(p, "rb") as f:
@@ -83,8 +103,8 @@ def _files(paths: list[str], page: str | None, entry_module: str, entry_name: st
         if n.endswith(".py"):
             with open(os.path.join(PACKAGE_DIR, n), "rb") as f:
                 out.append({"file_name": f"clearml_app/{n}", "contents": base64.b64encode(f.read()).decode()})
-    with open(os.path.join(PACKAGE_DIR, "runner.py"), "rb") as f:
-        out.append({"file_name": "clearml_app_runner.py", "contents": base64.b64encode(f.read()).decode()})
+    for name, data in runtime.files():
+        out.append({"file_name": name, "contents": base64.b64encode(data).decode()})
     settings = f"ENTRY_MODULE={entry_module}\nENTRY_NAME={entry_name}\nPAGE={os.path.basename(page) if page else ''}\n"
     out.append({"file_name": "clearml_app.env", "contents": base64.b64encode(settings.encode()).decode()})
     if page:
@@ -122,9 +142,10 @@ def _next_version(app: App) -> str:
 
 
 def publish(app: App, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
-            page: str | None, min_scores: dict[str, float] | None) -> dict:
+            page: str | None, min_scores: dict[str, float] | None, runtime: str | ModuleType | None = None) -> dict:
     if app.deployed:
         raise PlatformError("publish runs from a development run, not from a published app")
+    rt = load_runtime(runtime)
     if min_scores:
         # this run's scores (reported scalars reach the server asynchronously, so do not read them back)
         scores = dict(app.last_eval) or {k: v.get("last") for k, v in
@@ -143,8 +164,8 @@ def publish(app: App, entrypoint: Callable, files: list[str], requirements: list
     print(f"clearml_app: publishing {app.name} {version} as app {app_id}", flush=True)
 
     up = call(app.session, "apps", "upload_custom_app", {
-        "config": base64.b64encode(_conf(app, app_id, version, queue, requirements).encode()).decode(),
-        "execution_files": _files(files, page, module, entrypoint.__name__),
+        "config": base64.b64encode(_conf(app, app_id, version, queue, requirements, rt).encode()).decode(),
+        "execution_files": _files(files, page, module, entrypoint.__name__, rt),
         "update_existing": True, "make_latest": True})
     application = (up.get("app_ids") or [app_id])[0]
 

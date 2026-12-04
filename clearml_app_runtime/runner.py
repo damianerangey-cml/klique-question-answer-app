@@ -1,5 +1,5 @@
-"""Serves a published app. Shipped with the app by `App.publish`; runs on the platform, never in the developer's
-process.
+"""The default runtime's server (clearml_app_runtime). Shipped with the app by `App.publish`; runs on the platform,
+never in the developer's process.
 
 Imports the app's module (whose `App.create` loads the published version, because CLEARML_APP_VERSION is set) and
 serves its entrypoint:

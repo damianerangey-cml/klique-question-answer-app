@@ -9,8 +9,14 @@ uses APIs the platform already has:
   * components are declared by name; their addresses and a router token are looked up on the platform
   * `@app.trace` records the decorated functions only; traces go to the run's own task as an artifact
   * prompts live in a registry (clearml_app.prompts): named, numbered versions with aliases; `app.prompt` loads one
-  * `app.evaluate` runs an eval set (a ClearML Dataset) through the app and reports scores on the version
-  * `app.publish` uploads the code as a tenant-owned app (apps.upload_custom_app) and launches it
+  * `app.evaluate` runs an eval set (a ClearML Dataset) through the app with scorers you pass (plain functions) and
+    reports scores on the version; `clearml_app.scorers` is an optional library of ready-made ones
+  * `app.publish` uploads the code as a tenant-owned app (apps.upload_custom_app) and launches it; what serves it is
+    a separate runtime (default `clearml_app_runtime`), never the SDK
+
+The contract (tests/test_contract.py): every part works on its own; the SDK adds to the host process and never takes
+it over (no global tracer provider, coexists with any OpenTelemetry setup); where spans go is a setting (clearml,
+export, off); data shapes are open; no app shape is built into the core.
 
 Nothing here patches a library or runs at import time. See docs/plans/ai-apps-on-clearml/ in ClearML-HOL for the
 design this follows.

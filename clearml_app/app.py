@@ -96,7 +96,8 @@ class Component:
 class App:
     """An AI app on ClearML. Create one per script with `App.create(project=..., name=...)`."""
 
-    def __init__(self, project: str, name: str, task: Task, version_task: Task, deployed: bool):
+    def __init__(self, project: str, name: str, task: Task, version_task: Task, deployed: bool,
+                 tracing: str | None = None):
         self.project, self.name = project, name
         self.task = task                  # where traces go: the version's run, or the running instance
         self.version_task = version_task  # the version this code is
@@ -109,20 +110,23 @@ class App:
         self.tools: dict[str, dict] = {}
         self.entrypoint: str | None = None
         self.last_eval: dict[str, float] = {}  # the scores of this run's last evaluate()
-        self.tracer = Tracer(task, name)
+        self.tracer = Tracer(task, name, tracing)
         self._token: tuple[str, float] | None = None
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ register
     @classmethod
-    def create(cls, project: str, name: str, description: str = "") -> "App":
+    def create(cls, project: str, name: str, description: str = "", tracing: str | None = None) -> "App":
         """Register the app (once) and start a new version for this run - or, inside a published app, load the
-        version that was published."""
+        version that was published.
+
+        `tracing` - where spans go: `clearml` (default: kept on the version), `export` (OpenTelemetry only, nothing
+        written to ClearML) or `off`. Default: CLEARML_APP_TRACING, else `clearml`. See clearml_app.trace."""
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", name):
             raise ValueError("an app name is lowercase letters, digits and dashes, e.g. support-assistant")
         version_id = os.environ.get("CLEARML_APP_VERSION") or os.environ.get("ARGS_VERSION")
         if version_id:
-            return cls._load(project, name, version_id)
+            return cls._load(project, name, version_id, tracing)
         app_project = f"{project}/{name}"  # a normal, visible project: cost, GPU hours and tokens add up here
         task = Task.current_task() or Task.init(
             project_name=app_project, task_name=f"{name} run", task_type=Task.TaskTypes.custom,
@@ -134,17 +138,17 @@ class App:
         task.update_parameters({"App/name": name, "App/project": project})
         # state, number, instance: system tags (see publish.set_state); a new version starts as a draft
         task.set_system_tags(sorted(set(task.get_system_tags() or []) | {"app-state:draft"}))
-        app = cls(project, name, task, task, deployed=False)
+        app = cls(project, name, task, task, deployed=False, tracing=tracing)
         print(f"clearml_app: {name} - new version {task.id}", flush=True)
         return app
 
     @classmethod
-    def _load(cls, project: str, name: str, version_id: str) -> "App":
+    def _load(cls, project: str, name: str, version_id: str, tracing: str | None = None) -> "App":
         instance = Task.current_task() or Task.init()
         version = Task.get_task(task_id=version_id)
         instance.set_system_tags(sorted(set(instance.get_system_tags() or []) | {INSTANCE_TAG}))
         instance.update_parameters({"App/name": name, "App/project": project, "App/version_task": version_id})
-        app = cls(project, name, instance, version, deployed=True)
+        app = cls(project, name, instance, version, deployed=True, tracing=tracing)
         cfg = json.loads(version.get_configuration_object("App") or "{}")
         app._version_cfg = cfg
         print(f"clearml_app: {name} - serving version {version_id} ({app.version_number or 'draft'})", flush=True)
@@ -290,12 +294,14 @@ class App:
         return eval_set(self, name, rows)
 
     def publish(self, entrypoint: Callable, files: list[str], requirements: list[str], queue: str,
-                page: str | None = None, min_scores: dict[str, float] | None = None) -> dict:
+                page: str | None = None, min_scores: dict[str, float] | None = None, runtime=None) -> dict:
+        """Upload this version's code as the app's next version and start it. `runtime` is what serves it on the
+        platform (default `clearml_app_runtime`; any module meeting the runtime contract)."""
         from .publish import publish
         self.entrypoint = f"{entrypoint.__module__}:{entrypoint.__name__}"
         self.entrypoint_inputs = _signature(entrypoint)
         self._save_config()
-        return publish(self, entrypoint, files, requirements, queue, page, min_scores)
+        return publish(self, entrypoint, files, requirements, queue, page, min_scores, runtime)
 
     def close(self) -> None:
         self.tracer.close()
