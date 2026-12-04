@@ -30,8 +30,6 @@ def column(title: str, metric: str, variant: str) -> dict:
 
 def _overview_rows(app) -> int:
     """Lines the overview takes: the heading, then one per subtask and per service."""
-    if app is None:
-        return 4
     return 1 + len(getattr(app, "subtasks", {}) or {}) + len(getattr(app, "components", {}) or {})
 
 
@@ -44,7 +42,7 @@ def _overview(app) -> dict:
 def _steps(app) -> dict:
     """Where a request's time goes, from the instance's own traces (`App/steps`, kept by the runtime). Sized to the
     app's traced functions: each is a row, plus the footer."""
-    rows = min(len(getattr(app, "steps", {}) or {}), STEP_ROWS) if app is not None else 4
+    rows = min(len(getattr(app, "steps", {}) or {}), STEP_ROWS)
     return {"contents": [{"type": "html", "title": "Where a request's time goes",
                           "text": "${hyperparams.App.steps.value}"}],
             "style": {"height": f"{96 + 28 * max(rows, 1)}px"}}
@@ -55,9 +53,8 @@ def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True, s
     side by side, and the log.
 
     `graphs`: (title, metric, [variants]) - or (metric, [variants]) - per graph; up to three share a line."""
-    def lines(app_or_columns) -> list[dict]:
-        app = None if isinstance(app_or_columns, list) else app_or_columns
-        columns = app_or_columns if app is None else list(getattr(app, "columns", []) or [])
+    def lines(app: "App") -> list[dict]:
+        columns = list(app.columns or [])
         out = [_overview(app)]
         if columns:
             out.append({"contents": [{"type": "scalar", "title": c["title"], "metric": c["metric"],
@@ -78,8 +75,7 @@ def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True, s
 
 def minimal() -> callable:
     """The overview and the log."""
-    def lines(app_or_columns) -> list[dict]:
-        app = None if isinstance(app_or_columns, list) else app_or_columns
+    def lines(app: "App") -> list[dict]:
         return [_overview(app), {"contents": [{"type": "log", "title": "Log"}], "style": {"height": "220px"}}]
     return lines
 
