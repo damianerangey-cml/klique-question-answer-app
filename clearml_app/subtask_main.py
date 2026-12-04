@@ -20,7 +20,9 @@ params = (task.get_parameters_as_dict().get("Subtask") or {})
 command = shlex.split(params.get("command") or "")
 port = int(params.get("port") or 0)
 cwd = params.get("working_dir") or None
-env = {**os.environ, **json.loads(params.get("env") or "{}")}
+# SUBTASK_PYTHON: this task's Python (with clearml and the subtask's requirements), for a command that prepares
+# something in Python first, e.g. sh -c "$SUBTASK_PYTHON fetch.py && exec my-server"
+env = {**os.environ, "SUBTASK_PYTHON": sys.executable, **json.loads(params.get("env") or "{}")}
 if not command or not port:
     sys.exit("subtask: command and port are required")
 
