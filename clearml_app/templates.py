@@ -156,10 +156,54 @@ def _a(href: str | None, inner: str, plain: bool = False) -> str:
     return f'<a href="{html.escape(href)}" target="_top" style="{style}">{inner}</a>'
 
 
-def overview_html(app: "App", statuses: dict[str, str] | None = None) -> str:
-    """`App/overview`: the app's details. A heading (version, identity, the code it was built from) with the prompts,
-    data and models the version pins as chips; then a card per subtask and per service, with its platform status
-    (`statuses`, by task id), what it runs and where. Plain HTML, no scripts."""
+# the webapp's own icon font (`al-icon al-ico-*`), one glyph per kind of dependency
+ICONS = {"subtask": "al-ico-type-service", "service": "al-ico-model-endpoints", "prompt": "al-ico-documentation",
+         "dataset": "al-ico-datasets-outlined", "model": "al-ico-model"}
+USED_BY_SHOWN = 3   # most step names a card lists
+
+
+def used_by(traces: list[dict] | None) -> dict[str, list[str]]:
+    """`type:name` -> the steps (span names) that recorded using it (`clearml.app.uses`), in the order first seen.
+    The request frame itself is not a step."""
+    out: dict[str, list[str]] = {}
+    for t in traces or []:
+        for span in t.get("spans") or []:
+            if span.get("kind") == "request":
+                continue
+            for ref in span.get("uses") or []:
+                steps = out.setdefault(ref.split("@", 1)[0], [])
+                if span.get("name") and span["name"] not in steps:
+                    steps.append(span["name"])
+    return out
+
+
+def _card(kind: str, name: str, detail: str, status: str | None = None, has_status: bool = False,
+          steps: list[str] | None = None, hover: str = "") -> str:
+    e = html.escape
+    lines = [f'<div style="font-size:12px;color:{MUTED};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+             f'{detail}</div>']
+    if has_status:
+        colour = UNKNOWN_COLOUR if not status else STATUS_COLOURS.get(status, STOPPED_COLOUR)
+        word = STATUS_WORDS.get(status or "", status or "status unknown")
+        lines.append(f'<div style="font-size:12px;color:{colour};margin-top:6px">{_dot(status)}{e(word)}</div>')
+    if steps:
+        shown = ", ".join(e(x) for x in steps[:USED_BY_SHOWN])
+        more = f" +{len(steps) - USED_BY_SHOWN}" if len(steps) > USED_BY_SHOWN else ""
+        lines.append(f'<div style="font-size:12px;color:{MUTED};margin-top:{2 if has_status else 6}px">'
+                     f'used by {shown}{more}</div>')
+    title = f' title="{e(hover)}"' if hover else ""
+    return (f'<div{title} style="border:1px solid {BORDER};border-radius:12px;padding:10px 12px;min-width:0">'
+            f'<div style="display:flex;align-items:center;gap:8px;min-width:0">'
+            f'<i class="al-icon {ICONS.get(kind, ICONS["service"])}" style="color:{MUTED};font-size:18px;width:18px;'
+            f'height:18px"></i><span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;'
+            f'white-space:nowrap">{name}</span></div>' + "".join(lines) + "</div>")
+
+
+def overview_html(app: "App", statuses: dict[str, str] | None = None, traces: list[dict] | None = None) -> str:
+    """`App/overview`: the app's details. A heading (version, identity, the code it was built from), then a card for
+    everything the version depends on: its subtasks and services with their platform status (`statuses`, by task id),
+    and the prompts, data and models it pins. Each card names the steps that recorded using it (from `traces`).
+    Plain HTML, no scripts."""
     e, statuses = html.escape, statuses or {}
     who = app.identity.get("name") or "?"
     cfg = getattr(app, "_version_cfg", None) or {}
@@ -172,37 +216,36 @@ def overview_html(app: "App", statuses: dict[str, str] | None = None) -> str:
         meta.append("code " + _a(task_url(run, "execution") if run else None, e(code[:7])))
     if isinstance(task_id, str):
         meta.append("task " + _a(task_url(task_id), e(task_id[:7])))
-    chips = []
-    for u in app.uses.values():
-        if u["type"] in ("prompt", "dataset", "model"):
-            label = f"{u['type']} {e(u['name'])}" + (f" v{e(str(u['version']))}" if u.get("version") else "")
-            if u.get("role"):
-                label += f" &middot; {e(str(u['role']))}"
-            chips.append(_a(ref_url(u), _chip(label)))
-    head = (f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+    head = (f'<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">'
             f'<span style="font-weight:600;font-size:15px">'
             f'{_a(project_url(project) if isinstance(project, str) else None, e(app.name))} '
             f'{_a(version_url(app.version), e(app.version_number or ""))}</span>'
-            f'<span style="color:{MUTED}">{" &middot; ".join(meta)}</span><span style="flex:1"></span>'
-            + "".join(chips) + "</div>")
+            f'<span style="color:{MUTED}">{" &middot; ".join(meta)}</span></div>')
+    used = used_by(traces)
     cards = []
     for s in app.subtasks.values():
-        name = _a(task_url(s.task_id, "log") if s.task_id else None, e(s.name))
-        where = e(s._address) if s._address else "no address yet"
-        cards.append((statuses.get(s.task_id or ""), name, f"subtask &middot; {e(s.image)} &middot; {where}"))
+        cards.append(_card("subtask", _a(task_url(s.task_id, "log") if s.task_id else None, e(s.name)), e(s.image),
+                           statuses.get(s.task_id or ""), True, used.get(f"subtask:{s.name}"),
+                           s._address or "no address yet"))
     for c in app.components.values():
         where = f"route {e(c.route)}" if c.route else (e(c.base) if c.base else "not resolved")
         page = instance_url(c.app_id, c.instance_id) if c.instance_id and c.app_id else None
-        cards.append((statuses.get(c.instance_id or ""), _a(page, e(c.name)), f"{e(c.kind)} &middot; {where}"))
+        cards.append(_card("service", _a(page, e(c.name)), f"{e(c.kind)} &middot; {where}",
+                           statuses.get(c.instance_id or ""), True, used.get(f"service:{c.name}")))
+    for kind in ("prompt", "dataset", "model"):
+        for u in app.uses.values():
+            if u["type"] != kind:
+                continue
+            detail = kind + (f" v{e(str(u['version']))}" if u.get("version") else "")
+            for extra in (u.get("alias"), u.get("role")):
+                if extra:
+                    detail += f" &middot; {e(str(extra))}"
+            cards.append(_card(kind, _a(ref_url(u), e(u["name"])), detail, steps=used.get(f"{kind}:{u['name']}")))
     grid = ""
     if cards:
-        grid = ('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;'
-                'margin-top:12px">' + "".join(
-                    f'<div style="border:1px solid {BORDER};border-radius:8px;padding:8px 12px;min-width:0">'
-                    f'<div>{_dot(st)}<span style="font-weight:500">{name}</span></div>'
-                    f'<div style="font-size:12px;color:{MUTED};overflow:hidden;text-overflow:ellipsis;'
-                    f'white-space:nowrap">{sub}</div></div>' for st, name, sub in cards) + "</div>")
-    return f'<div style="font-size:14px;line-height:1.6;color:inherit">{head}{grid}</div>'
+        grid = ('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;'
+                'margin-top:12px">' + "".join(cards) + "</div>")
+    return f'<div style="font-size:14px;line-height:1.5;color:inherit">{head}{grid}</div>'
 
 
 def _number(v: float) -> str:
@@ -311,7 +354,7 @@ def requests_html(traces: list[dict] | None, rows: int = 6) -> str:
 def page(app: "App") -> dict[str, str]:
     """Every value the instance page reads, as of now: what the runtime writes each minute."""
     traces = app.tracer.traces()
-    return {"App/overview": overview_html(app, app.statuses()), "App/summary": summary_html(app, traces),
+    return {"App/overview": overview_html(app, app.statuses(), traces), "App/summary": summary_html(app, traces),
             "App/steps": steps_html(traces, app.tracer.mode), "App/requests": requests_html(traces)}
 
 

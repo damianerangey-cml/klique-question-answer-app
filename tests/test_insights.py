@@ -72,9 +72,11 @@ def test_the_details_show_pinned_references_and_each_dependency_with_its_platfor
     app.use("dataset", "golden", version="1.0.0", id="d1", role="eval set")
     out = templates.overview_html(app, {"t-index": "in_progress"})
     assert "<th" not in out and "<table" not in out
-    assert "prompt system v3" in out and "dataset golden v1.0.0 &middot; eval set" in out
-    assert "subtask &middot; search:1 &middot; 10.0.0.5:9000" in out and "no address yet" in out
-    assert out.count(templates.STATUS_COLOURS["in_progress"]) == 1 and templates.UNKNOWN_COLOUR in out
+    assert "prompt v3" in out and "dataset v1.0.0 &middot; eval set" in out
+    assert 'title="10.0.0.5:9000"' in out and 'title="no address yet"' in out     # where it answers, on hover
+    for icon in (templates.ICONS["subtask"], templates.ICONS["prompt"], templates.ICONS["dataset"]):
+        assert icon in out
+    assert out.count(templates.STATUS_COLOURS["in_progress"]) == 2 and templates.UNKNOWN_COLOUR in out   # dot and word
     assert 'title="running"' in out and 'title="status unknown"' in out
 
 
@@ -190,3 +192,24 @@ def test_the_summary_links_live_numbers_to_the_instance_and_scores_to_the_eval()
 
 def test_links_escape_ids():
     assert templates.task_url('x"><script>') == "/projects/*/tasks/x%22%3E%3Cscript%3E"
+
+
+def test_each_card_names_the_steps_that_recorded_using_it():
+    app = make_app(FakePlatform())
+    s = app.subtask("index", image="search:1", command="/bin/search", port=9000)
+    s.task_id = "t-index"
+    app.subtask("cache", image="kv:2", command="/bin/kv", port=6379)
+    app.use("prompt", "system", version=3, id="p1")
+    app.use("dataset", "golden", version="1.0.0", id="d1")
+    out = templates.overview_html(app, {"t-index": "in_progress"}, [trace(0, 40, 900), trace(1, 40, 900)])
+    assert "used by lookup" in out                  # subtask:index, recorded on the lookup span
+    assert "used by call_model" in out               # prompt:system@3: the version is not part of the match
+    assert out.count("used by") == 2                 # cache and golden: no span used them, so nothing is claimed
+
+
+def test_used_by_skips_the_request_frame_and_lists_each_step_once():
+    t = trace(0, 40, 900)
+    t["spans"][0]["uses"] = ["subtask:index"]        # the request frame is not a step
+    used = templates.used_by([t, trace(1, 40, 900)])
+    assert used["subtask:index"] == ["lookup"] and used["prompt:system"] == ["call_model"]
+    assert templates.used_by(None) == {}
