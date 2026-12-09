@@ -213,3 +213,9 @@ def test_used_by_skips_the_request_frame_and_lists_each_step_once():
     used = templates.used_by([t, trace(1, 40, 900)])
     assert used["subtask:index"] == ["lookup"] and used["prompt:system"] == ["call_model"]
     assert templates.used_by(None) == {}
+
+
+def test_panel_titles_name_what_they_show():
+    app = make_app(FakePlatform())
+    titles = [c.get("title") for line in templates.service_health()(app) for c in line["contents"] if c.get("title")]
+    assert "Span latency" in titles and "Recent requests" in titles

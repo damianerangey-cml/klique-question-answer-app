@@ -8,7 +8,7 @@ live app without the manifest changing:
   App/overview   the app's details: version, identity, code, pinned references, and its subtasks and services with
                  their platform status
   App/summary    live numbers from the instance's own traces, and its version's eval scores against the version before
-  App/steps      where a request's time goes, from the recorded span tree
+  App/steps      each span's median latency, as the request's span tree
   App/requests   the latest requests
 
     templates.service_health()                       # details, summary, steps and requests, request graphs, log
@@ -46,14 +46,14 @@ def _overview(app) -> dict:
 
 
 def service_health(graphs: Iterable[tuple] = REQUEST_GRAPHS, log: bool = True, steps: bool = True) -> callable:
-    """The details; live numbers next to quality against the previous version; where a request's time goes next to the
+    """The details; live numbers next to quality against the previous version; span latency next to the
     latest requests (`steps`); the graphs side by side; and the log. The app's columns go to the instances table.
 
     `graphs`: (title, metric, [variants]) - or (metric, [variants]) - per graph; up to three share a line."""
     def lines(app: "App") -> list[dict]:
         out = [_overview(app), {"contents": [_html("summary")]}]
         if steps:
-            out.append({"contents": [_html("steps", "Where a request's time goes"), _html("requests", "Recent requests")]})
+            out.append({"contents": [_html("steps", "Span latency"), _html("requests", "Recent requests")]})
         charts = []
         for g in graphs:
             title, metric, variants = g if len(g) == 3 else (f"{g[0]}: {', '.join(g[1])}", g[0], g[1])
